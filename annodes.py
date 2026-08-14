@@ -216,7 +216,12 @@ def read_root():
         conn.close()
     except Exception as e:
         pass
-    return FileResponse(os.path.join(BASE_DIR, "annodes.html"))
+    NO_CACHE_HEADERS = {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0"
+    }
+    return FileResponse(os.path.join(BASE_DIR, "annodes.html"), headers=NO_CACHE_HEADERS)
 
 @app.get("/nodes/{file_path:path}")
 def serve_node_modules(file_path: str):
@@ -224,7 +229,11 @@ def serve_node_modules(file_path: str):
     safe_path = os.path.normpath(file_path).lstrip(os.sep)
     full_path = os.path.join(BASE_DIR, "nodes", safe_path)
     if os.path.exists(full_path) and os.path.isfile(full_path):
-        return FileResponse(full_path)
+        return FileResponse(full_path, headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0"
+        })
     raise HTTPException(status_code=404, detail=f"Node module not found: {file_path}")
 
 @app.get("/{flow_id}")
