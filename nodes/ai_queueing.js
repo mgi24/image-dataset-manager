@@ -5,10 +5,7 @@
     paused: false,
     progress_pct: 0,
     ai_history: [],
-    last_preview: null,
     last_logs: null,
-    preview_width: 320,
-    preview_height: 180,
     logs_height: 60
   };
 
@@ -181,29 +178,6 @@
     btnRow.appendChild(retriesRow);
     ctrlGroup.appendChild(btnRow);
     body.appendChild(ctrlGroup);
-
-    // Resizable Preview frame
-    const previewContainer = document.createElement('div');
-    previewContainer.className = 'preview-container resizable-box';
-    previewContainer.id = `preview-container-${node.id}`;
-    previewContainer.style.cssText = 'overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding: 6px; align-items: stretch; justify-content: flex-start; margin-top: 6px;';
-    if (node.properties.preview_width) {
-      previewContainer.style.width = node.properties.preview_width + 'px';
-    }
-    if (node.properties.preview_height) {
-      previewContainer.style.height = node.properties.preview_height + 'px';
-    }
-    previewContainer.onmouseup = () => {
-      if (previewContainer.clientHeight) {
-        node.properties.preview_height = previewContainer.clientHeight;
-      }
-      if (previewContainer.clientWidth) {
-        node.properties.preview_width = previewContainer.clientWidth;
-      }
-      window.App.saveCanvas();
-    };
-    
-    body.appendChild(previewContainer);
 
     // --- AI Answers Resolution History Panel ---
     const historyGroup = document.createElement('div');
@@ -378,9 +352,5 @@
         window.App.saveCanvas();
       }
     };
-    
-    setTimeout(() => {
-      window.App.renderPreviewContent(node.id, node.properties.last_preview);
-    }, 0);
   };
 })();
