@@ -468,17 +468,54 @@ def save_ai_decision_config(payload: AIConfigSaveRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# Pause state mapping: node_id -> bool
+# Pause state and active queue session tracking
 _paused_queues = {}
+_active_queue_sessions = {}
+_requeue_requests = {}
 
 class PauseToggleRequest(BaseModel):
     node_id: str
     paused: bool
 
 @app.post("/api/ai-queue/pause-toggle")
-def pause_toggle(payload: PauseToggleRequest):
+async def pause_toggle(payload: PauseToggleRequest):
     _paused_queues[payload.node_id] = payload.paused
     return {"success": True, "paused": payload.paused}
+
+class RequeueRequest(BaseModel):
+    node_id: str
+    pair_id: Optional[str] = None
+    history_id: Optional[str] = None
+
+@app.post("/api/ai-queue/requeue")
+async def ai_queue_requeue(payload: RequeueRequest):
+    node_id = payload.node_id
+    pair_id = payload.pair_id
+    history_id = payload.history_id
+
+    session = _active_queue_sessions.get(node_id)
+    if not session or not session.get("is_active"):
+        return {"success": False, "message": "Queue untuk frame ini sudah selesai atau tidak aktif."}
+        
+    target_cp = None
+    for h in session.get("history", []):
+        if (history_id and h.get("id") == history_id) or (pair_id and h.get("pair_id") == pair_id):
+            target_cp = h.get("conflict_pair")
+            break
+            
+    if not target_cp:
+        for it in session.get("queue_items", []):
+            if it.get("pair_id") == pair_id:
+                target_cp = it
+                break
+
+    if target_cp:
+        if node_id not in _requeue_requests:
+            _requeue_requests[node_id] = []
+        _requeue_requests[node_id].append(target_cp)
+        return {"success": True, "message": f"Conflict {pair_id or ''} berhasil dimasukkan kembali ke antrean."}
+    else:
+        return {"success": False, "message": "Item konflik tidak ditemukan di frame ini."}
 
 class QueuePausedException(Exception):
     pass
@@ -2866,23 +2903,48 @@ async def run_flow(payload: RunFlowRequest, request: Request):
             active_workers.sort()
             max_retries = node["properties"].get("max_retries", 3)
             
-            K = len(conflict_pairs)
+            base_resolved = list(resolved_annotations)
+            resolved_by_pair = {}
+            failed_by_pair = {}
+            
+            queue_items = list(conflict_pairs)
+            ai_history = []
+            
+            _requeue_requests[node_id] = []
+            _active_queue_sessions[node_id] = {
+                "is_active": True,
+                "queue_items": queue_items,
+                "history": ai_history
+            }
+
+            # Flush history at the start of frame
             event_queue.put({
                 "type": "node_state_update",
                 "node_id": node_id,
                 "properties": {
                     "is_processing": True,
-                    "progress_pct": 0 if K > 0 else 100,
+                    "progress_pct": 0 if len(queue_items) > 0 else 100,
                     "processed_count": 0,
-                    "total_count": K
+                    "total_count": len(queue_items),
+                    "ai_history": []
                 }
             })
 
             k = 0
-            while k < K:
+            while k < len(queue_items):
                 if _flow_session.stopped:
                     raise FlowStoppedException("Flow dihentikan oleh pengguna.")
-                cp = conflict_pairs[k]
+                    
+                # Ingest any pending requeue requests
+                if node_id in _requeue_requests and _requeue_requests[node_id]:
+                    while _requeue_requests[node_id]:
+                        re_item = _requeue_requests[node_id].pop(0)
+                        queue_items.append(re_item)
+
+                K = len(queue_items)
+                cp = queue_items[k]
+                pair_id = cp.get("pair_id", f"conflict-{k+1}")
+
                 while _paused_queues.get(node_id, False):
                     if _flow_session.stopped:
                         raise FlowStoppedException("Flow dihentikan oleh pengguna.")
@@ -2894,6 +2956,7 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                             "progress_pct": int((k / K) * 100) if K > 0 else 0,
                             "processed_count": k,
                             "total_count": K,
+                            "ai_history": list(ai_history),
                             "last_logs": f'<div style="color:#f59e0b; font-weight:bold;">[PAUSED] Queue paused at conflict {k+1}/{K}. click Resume to continue.</div>'
                         }
                     })
@@ -2965,6 +3028,7 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                                 "progress_pct": progress_pct,
                                 "processed_count": k,
                                 "total_count": K,
+                                "ai_history": list(ai_history),
                                 "last_logs": status_log
                             }
                         })
@@ -3021,24 +3085,56 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                                 "chat_history": list(messages)
                             })
                             
+                    selected_item = None
                     if choice is not None:
                         selected_item = cp["items"][choice - 1]
-                        resolved_annotations.append({
+                        resolved_by_pair[pair_id] = {
                             "class_id": selected_item["class_id"],
                             "coords": selected_item["coords"],
                             "is_segment": selected_item["is_segment"],
                             "confidence": selected_item.get("confidence", 1.0)
-                        })
+                        }
+                        if pair_id in failed_by_pair:
+                            del failed_by_pair[pair_id]
                     else:
-                        for item in cp["items"]:
-                            failed_annotations.append({
-                                "class_id": item["class_id"],
-                                "coords": item["coords"],
-                                "is_segment": item["is_segment"],
-                                "confidence": item.get("confidence", 1.0)
-                            })
+                        failed_by_pair[pair_id] = [{
+                            "class_id": item["class_id"],
+                            "coords": item["coords"],
+                            "is_segment": item["is_segment"],
+                            "confidence": item.get("confidence", 1.0)
+                        } for item in cp["items"]]
+                        if pair_id in resolved_by_pair:
+                            del resolved_by_pair[pair_id]
                     
-                    # Update progress after completing item k
+                    # Record history item for this conflict pair
+                    history_entry = {
+                        "id": f"{pair_id}_{int(time.time()*1000)}",
+                        "pair_id": pair_id,
+                        "conflict_index": k + 1,
+                        "worker_node_id": w_nid,
+                        "choice": choice,
+                        "valid": choice is not None,
+                        "selected_class_name": selected_item.get("class_name", f"Class {selected_item['class_id']}") if selected_item else "Failed",
+                        "selected_pin": selected_item.get("pin_label", selected_item.get("pin_name", f"Choice {choice}")) if selected_item else "None",
+                        "thumbnail": selected_item.get("image", "") if selected_item else (cp["items"][0].get("image", "") if cp.get("items") else ""),
+                        "candidate_count": len(cp.get("items", [])),
+                        "conflict_pair": cp
+                    }
+                    
+                    # Replace or append in ai_history
+                    exist_i = next((i for i, h in enumerate(ai_history) if h.get("pair_id") == pair_id), None)
+                    if exist_i is not None:
+                        ai_history[exist_i] = history_entry
+                    else:
+                        ai_history.append(history_entry)
+
+                    # Ingest any new requeue requests
+                    if node_id in _requeue_requests and _requeue_requests[node_id]:
+                        while _requeue_requests[node_id]:
+                            re_item = _requeue_requests[node_id].pop(0)
+                            queue_items.append(re_item)
+
+                    K = len(queue_items)
                     k_done_pct = int(((k + 1) / K) * 100) if K > 0 else 100
                     event_queue.put({
                         "type": "node_state_update",
@@ -3047,7 +3143,8 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                             "is_processing": True,
                             "progress_pct": k_done_pct,
                             "processed_count": k + 1,
-                            "total_count": K
+                            "total_count": K,
+                            "ai_history": list(ai_history)
                         }
                     })
                     k += 1
@@ -3061,15 +3158,21 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                     })
                     pass
                         
-            final_resolved = resolved_annotations
+            if node_id in _active_queue_sessions:
+                _active_queue_sessions[node_id]["is_active"] = False
+
+            final_resolved = base_resolved + list(resolved_by_pair.values())
+            final_failed = []
+            for f_list in failed_by_pair.values():
+                final_failed.extend(f_list)
             
             preview_img = draw_resolved_annotations(img, final_resolved, src_classes)
             _, buffer = cv2.imencode(".jpg", preview_img)
             preview_b64 = base64.b64encode(buffer).decode("utf-8")
             
             log_html = f'<div style="color:#34d399; font-weight:bold;">Queue finished! Resolved {len(final_resolved)} annotations.</div>'
-            if failed_annotations:
-                log_html += f'<div style="color:#ef4444; font-weight:bold;">{len(failed_annotations)} annotations failed to resolve and routed to failed output.</div>'
+            if final_failed:
+                log_html += f'<div style="color:#ef4444; font-weight:bold;">{len(final_failed)} annotations failed to resolve and routed to failed output.</div>'
                 
             with cache_lock:
                 previews[node_id] = preview_b64
@@ -3078,7 +3181,7 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                 eval_cache[(node_id, "image")] = src_image_path
                 eval_cache[(node_id, "annotation")] = final_resolved
                 eval_cache[(node_id, "failed_image")] = src_image_path
-                eval_cache[(node_id, "failed_annotation")] = failed_annotations
+                eval_cache[(node_id, "failed_annotation")] = final_failed
                 
             event_queue.put({
                 "type": "node_state_update",
@@ -3086,9 +3189,10 @@ async def run_flow(payload: RunFlowRequest, request: Request):
                 "properties": {
                     "is_processing": False,
                     "progress_pct": 100,
-                    "processed_count": K,
-                    "total_count": K,
+                    "processed_count": len(queue_items),
+                    "total_count": len(queue_items),
                     "paused": False,
+                    "ai_history": list(ai_history),
                     "last_logs": log_html,
                     "last_preview": preview_b64
                 }

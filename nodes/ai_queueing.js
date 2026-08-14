@@ -4,6 +4,7 @@
     max_retries: 3,
     paused: false,
     progress_pct: 0,
+    ai_history: [],
     last_preview: null,
     last_logs: null,
     preview_width: 320,
@@ -203,6 +204,151 @@
     };
     
     body.appendChild(previewContainer);
+
+    // --- AI Answers Resolution History Panel ---
+    const historyGroup = document.createElement('div');
+    historyGroup.className = 'field-group ai-history-group';
+    historyGroup.style.cssText = 'margin-top: 6px; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 6px; background: rgba(15, 23, 42, 0.6);';
+
+    const historyHeader = document.createElement('div');
+    historyHeader.style.cssText = 'display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 0.72rem; font-weight: bold; color: #94a3b8;';
+    
+    const historyList = Array.isArray(node.properties.ai_history) ? node.properties.ai_history : [];
+    const validCount = historyList.filter(h => h.valid).length;
+    
+    historyHeader.innerHTML = `
+      <span style="display:flex; align-items:center; gap:5px; color:#38bdf8;">
+        📜 <span>AI Answer History</span>
+        <span style="font-size:0.65rem; background:rgba(56,189,248,0.2); color:#38bdf8; padding:1px 6px; border-radius:10px; font-weight:normal;">${validCount}/${historyList.length}</span>
+      </span>
+      <span style="font-size:0.65rem; color:var(--text-muted); font-weight:normal;">(Frame Aktif)</span>
+    `;
+    historyGroup.appendChild(historyHeader);
+
+    const historyContainer = document.createElement('div');
+    historyContainer.className = 'ai-history-container';
+    historyContainer.style.cssText = 'max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px;';
+
+    if (historyList.length === 0) {
+      const emptyNotice = document.createElement('div');
+      emptyNotice.style.cssText = 'font-size: 0.68rem; color: var(--text-muted); text-align: center; padding: 8px 4px; font-style: italic;';
+      emptyNotice.textContent = 'Belum ada keputusan AI pada frame ini.';
+      historyContainer.appendChild(emptyNotice);
+    } else {
+      historyList.forEach((item, idx) => {
+        const itemCard = document.createElement('div');
+        itemCard.style.cssText = `
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 4px 6px;
+          border-radius: 4px;
+          background: ${item.valid ? 'rgba(16, 185, 129, 0.08)' : 'rgba(239, 68, 68, 0.08)'};
+          border: 1px solid ${item.valid ? 'rgba(16, 185, 129, 0.25)' : 'rgba(239, 68, 68, 0.25)'};
+          font-size: 0.7rem;
+        `;
+
+        // Left side: Thumbnail + Info
+        const leftSide = document.createElement('div');
+        leftSide.style.cssText = 'display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;';
+
+        if (item.thumbnail) {
+          const thumb = document.createElement('img');
+          thumb.src = `data:image/jpeg;base64,${item.thumbnail}`;
+          thumb.style.cssText = 'width: 32px; height: 32px; object-fit: contain; background: #000; border-radius: 3px; border: 1px solid rgba(255,255,255,0.1); flex-shrink: 0;';
+          leftSide.appendChild(thumb);
+        }
+
+        const infoCol = document.createElement('div');
+        infoCol.style.cssText = 'display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1;';
+        
+        const topText = document.createElement('div');
+        topText.style.cssText = 'display: flex; align-items: center; gap: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
+        topText.innerHTML = `
+          <span style="font-weight: 700; color: #e2e8f0;">#${item.conflict_index || (idx+1)}</span>
+          <span style="color: ${item.valid ? '#34d399' : '#f87171'}; font-weight: 600;">${item.valid ? `✓ Choice ${item.choice}` : '✗ Failed'}</span>
+        `;
+
+        const subText = document.createElement('div');
+        subText.style.cssText = 'font-size: 0.64rem; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
+        subText.textContent = item.valid ? `${item.selected_class_name} (${item.selected_pin})` : 'Parsing failed';
+
+        infoCol.append(topText, subText);
+        leftSide.appendChild(infoCol);
+
+        // Right side: Repeat Button 🔁
+        const repeatBtn = document.createElement('button');
+        repeatBtn.className = 'btn';
+        repeatBtn.title = 'Masukkan kembali ke antrean untuk dievaluasi ulang oleh AI';
+        repeatBtn.style.cssText = `
+          padding: 3px 6px;
+          font-size: 0.68rem;
+          background: rgba(56, 189, 248, 0.15);
+          border: 1px solid rgba(56, 189, 248, 0.4);
+          color: #38bdf8;
+          border-radius: 4px;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          gap: 3px;
+          font-weight: 600;
+          flex-shrink: 0;
+          transition: all 0.15s ease;
+        `;
+        repeatBtn.innerHTML = '🔁 Repeat';
+
+        repeatBtn.onmouseenter = () => {
+          repeatBtn.style.background = 'rgba(56, 189, 248, 0.3)';
+        };
+        repeatBtn.onmouseleave = () => {
+          repeatBtn.style.background = 'rgba(56, 189, 248, 0.15)';
+        };
+
+        repeatBtn.onclick = async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          repeatBtn.disabled = true;
+          repeatBtn.innerHTML = '⏳...';
+
+          try {
+            const res = await fetch('/api/ai-queue/requeue', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                node_id: node.id,
+                pair_id: item.pair_id,
+                history_id: item.id
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              if (typeof window.showToast === 'function') {
+                window.showToast(data.message || `Conflict #${item.conflict_index} masuk antrean kembali!`, 'success');
+              }
+            } else {
+              if (typeof window.showToast === 'function') {
+                window.showToast(data.message || 'Gagal requeue item.', 'warning');
+              }
+            }
+          } catch (err) {
+            console.error('Requeue failed:', err);
+            if (typeof window.showToast === 'function') {
+              window.showToast('Gagal mengirim request requeue.', 'error');
+            }
+          } finally {
+            repeatBtn.disabled = false;
+            repeatBtn.innerHTML = '🔁 Repeat';
+          }
+        };
+
+        itemCard.append(leftSide, repeatBtn);
+        historyContainer.appendChild(itemCard);
+      });
+    }
+
+    historyGroup.appendChild(historyContainer);
+    body.appendChild(historyGroup);
 
     // Logs console
     const logsConsole = document.createElement('div');
