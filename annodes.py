@@ -7,7 +7,8 @@ import sqlite3
 import base64
 import argparse
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile, File
+import asyncio
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -600,31 +601,36 @@ class FlowExecutionSession:
 _flow_session = FlowExecutionSession()
 
 @app.get("/api/flow-session")
-def get_flow_session():
+async def get_flow_session():
     return _flow_session.get_status()
 
 @app.post("/api/stop-flow")
-def stop_flow():
+async def stop_flow():
     _paused_queues.clear()
     _flow_session.stop()
     return {"success": True, "message": "Flow force stopped."}
 
 @app.get("/api/flow-stream")
-def flow_stream():
-    def stream_generator():
+async def flow_stream(request: Request):
+    async def stream_generator():
         q, history = _flow_session.subscribe()
         try:
             for ev in history:
                 yield json.dumps(ev) + "\n"
             while _flow_session.is_running or not q.empty():
+                if await request.is_disconnected():
+                    break
                 try:
-                    ev = q.get(timeout=0.15)
+                    ev = q.get_nowait()
                     yield json.dumps(ev) + "\n"
                     if ev.get("type") in ("done", "error", "stopped"):
                         break
                 except queue.Empty:
                     if not _flow_session.is_running and q.empty():
                         break
+                    await asyncio.sleep(0.08)
+        except (asyncio.CancelledError, Exception):
+            pass
         finally:
             _flow_session.unsubscribe(q)
 
@@ -1928,7 +1934,7 @@ def draw_resolved_annotations(img, annotations, src_classes):
     return out_img
 
 @app.post("/api/run-flow")
-def run_flow(payload: RunFlowRequest):
+async def run_flow(payload: RunFlowRequest, request: Request):
     if _flow_session.is_running:
         raise HTTPException(status_code=400, detail="Flow saat ini sedang berjalan. Silakan tunggu atau klik Stop Flow terlebih dahulu.")
 
@@ -3473,20 +3479,25 @@ def run_flow(payload: RunFlowRequest):
     _flow_session.thread = t
     t.start()
 
-    def stream_generator():
+    async def stream_generator():
         q, history = _flow_session.subscribe()
         try:
             for ev in history:
                 yield json.dumps(ev) + "\n"
             while _flow_session.is_running or not q.empty():
+                if await request.is_disconnected():
+                    break
                 try:
-                    ev = q.get(timeout=0.15)
+                    ev = q.get_nowait()
                     yield json.dumps(ev) + "\n"
                     if ev.get("type") in ("done", "error", "stopped"):
                         break
                 except queue.Empty:
                     if not _flow_session.is_running and q.empty():
                         break
+                    await asyncio.sleep(0.08)
+        except (asyncio.CancelledError, Exception):
+            pass
         finally:
             _flow_session.unsubscribe(q)
 
