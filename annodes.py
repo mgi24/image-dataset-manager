@@ -8,6 +8,8 @@ import base64
 import argparse
 import uvicorn
 import asyncio
+import time
+import re
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -1881,34 +1883,62 @@ def process_overlap_comparator_node(node, connections_to, evaluate):
 
 def parse_ai_choice(vlm_output: str, num_candidates: int) -> Optional[int]:
     cleaned = vlm_output.strip()
+    
+    # If thinking prefix is included, isolate response part
+    if "RESPONSE:\n" in cleaned:
+        cleaned = cleaned.split("RESPONSE:\n")[-1].strip()
+    elif "</think>" in cleaned:
+        cleaned = cleaned.split("</think>")[-1].strip()
+
+    target_keys = (
+        "choice", "selected", "selected_image", "choice_index", 
+        "selected_index", "index", "image_index", "image", "select", 
+        "selection", "selected_item", "item", "item_index", "chosen", 
+        "chosen_image", "chosen_index", "result", "answer", "best_image",
+        "recommended_image", "preferred_image", "selected_option", 
+        "chosen_option", "best_candidate", "selected_candidate", "decision"
+    )
+
+    # 1. Try markdown code block extraction ```json ... ```
+    fence_matches = re.findall(r'```(?:json)?\s*([\s\S]*?)\s*```', cleaned, re.IGNORECASE)
+    for fence in reversed(fence_matches):
+        try:
+            data = json.loads(fence.strip())
+            if isinstance(data, dict):
+                for key in target_keys:
+                    val = data.get(key)
+                    if val is not None:
+                        num_m = re.search(r'\d+', str(val))
+                        if num_m:
+                            idx = int(num_m.group(0))
+                            if 1 <= idx <= num_candidates:
+                                return idx
+        except Exception:
+            pass
+
+    # 2. Try JSON object search in text (from start to end)
     try:
         start = cleaned.find('{')
         end = cleaned.rfind('}')
         if start != -1 and end != -1:
             json_str = cleaned[start:end+1]
             data = json.loads(json_str)
-            for key in (
-                "choice", "selected", "selected_image", "choice_index", 
-                "selected_index", "index", "image_index", "image", "select", 
-                "selection", "selected_item", "item", "item_index", "chosen", 
-                "chosen_image", "chosen_index", "result", "answer", "best_image",
-                "recommended_image", "preferred_image"
-            ):
-                val = data.get(key)
-                if val is not None:
-                    try:
-                        idx = int(val)
-                        if 1 <= idx <= num_candidates:
-                            return idx
-                    except (ValueError, TypeError):
-                        pass
+            if isinstance(data, dict):
+                for key in target_keys:
+                    val = data.get(key)
+                    if val is not None:
+                        num_m = re.search(r'\d+', str(val))
+                        if num_m:
+                            idx = int(num_m.group(0))
+                            if 1 <= idx <= num_candidates:
+                                return idx
     except Exception:
         pass
         
-    import re
+    # 3. Regex fallback
     patterns = [
-        r'(?:choice|selected|selected_image|choice_index|selected_index|image_index|image|index|chosen)\s*["\']?\s*[:=]\s*(\d+)',
-        r'pilih(?:kan)?\s*(?:gambar)?\s*(\d+)',
+        r'(?:choice|selected|selected_image|choice_index|selected_index|image_index|image|index|chosen|option|candidate)\s*["\']?\s*[:=]\s*(\d+)',
+        r'pilih(?:kan)?\s*(?:gambar|image|opsi|candidate)?\s*(\d+)',
         r'gambar\s*(\d+)',
         r'image\s*(\d+)',
         r'option\s*(\d+)',

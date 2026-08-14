@@ -56,6 +56,70 @@
     previewBox.textContent = generateAiPromptPreviewText(node);
   };
 
+  function formatMessageContent(content) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'formatted-msg-content';
+    wrapper.style.cssText = 'font-size: 0.75rem; line-height: 1.45; word-break: break-word;';
+
+    if (!content) return wrapper;
+
+    // Check if content has code blocks ```...``` or open ```...
+    const codeBlockRegex = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)(?:```|$)/g;
+    let lastIdx = 0;
+    let match;
+    let hasCodeBlock = false;
+
+    while ((match = codeBlockRegex.exec(content)) !== null) {
+      hasCodeBlock = true;
+      const textBefore = content.substring(lastIdx, match.index);
+      if (textBefore) {
+        const textNode = document.createElement('div');
+        textNode.style.cssText = 'white-space: pre-wrap; margin-bottom: 4px;';
+        textNode.textContent = textBefore;
+        wrapper.appendChild(textNode);
+      }
+
+      const lang = match[1] ? match[1].toLowerCase().trim() : '';
+      const code = match[2] || '';
+
+      const codeContainer = document.createElement('div');
+      codeContainer.style.cssText = 'margin: 6px 0; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; overflow: hidden; background: #060913; box-shadow: 0 2px 8px rgba(0,0,0,0.3);';
+
+      const codeHeader = document.createElement('div');
+      codeHeader.style.cssText = 'display: flex; justify-content: space-between; align-items: center; padding: 3px 8px; background: rgba(255,255,255,0.05); border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 0.62rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; font-family: monospace;';
+      codeHeader.innerHTML = `<span>💻 ${lang || 'json'}</span><span style="font-size:0.6rem; opacity:0.7; text-transform:none;">AI Output</span>`;
+
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'margin: 0; padding: 8px 10px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 0.7rem; line-height: 1.45; color: #a7f3d0; overflow-x: auto; white-space: pre-wrap; word-break: break-word; background: transparent;';
+      pre.textContent = code.trim();
+
+      codeContainer.append(codeHeader, pre);
+      wrapper.appendChild(codeContainer);
+
+      lastIdx = codeBlockRegex.lastIndex;
+      if (match[0].endsWith('```') === false) {
+        break;
+      }
+    }
+
+    if (lastIdx < content.length) {
+      const remainingText = content.substring(lastIdx);
+      if (remainingText) {
+        const textNode = document.createElement('div');
+        textNode.style.cssText = 'white-space: pre-wrap; margin-top: 4px;';
+        textNode.textContent = remainingText;
+        wrapper.appendChild(textNode);
+      }
+    }
+
+    if (!hasCodeBlock) {
+      wrapper.style.whiteSpace = 'pre-wrap';
+      wrapper.textContent = content;
+    }
+
+    return wrapper;
+  }
+
   window.App.renderChatHistory = function(nodeId) {
     const container = document.getElementById(`chat-container-${nodeId}`);
     if (!container) return;
@@ -140,10 +204,8 @@
       }
       rawContent = responsePart;
 
-      const txt = document.createElement('div');
-      txt.style.cssText = 'white-space:pre-wrap; word-break:break-word;';
-      txt.textContent = rawContent;
-      bubble.appendChild(txt);
+      const contentEl = formatMessageContent(rawContent);
+      bubble.appendChild(contentEl);
 
       if (msg.role === 'user' && Array.isArray(msg.images) && msg.images.length > 0) {
         const row = document.createElement('div');
