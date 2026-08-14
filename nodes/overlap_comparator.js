@@ -27,6 +27,13 @@
     const pins = window.App.createPinsLayout(node, pins_in, pins_out);
     body.appendChild(pins);
 
+    // Clean up any orphan rules that reference non-existent input pins
+    if (Array.isArray(node.properties.comparator_rules)) {
+      node.properties.comparator_rules = node.properties.comparator_rules.filter(r => 
+        inputPins.includes(r.src) && inputPins.includes(r.target)
+      );
+    }
+
     // Comparator Action Section
     const actionGroup = document.createElement('div');
     actionGroup.className = 'field-group';
@@ -34,9 +41,25 @@
     
     const actionHeader = document.createElement('div');
     actionHeader.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;';
-    actionHeader.innerHTML = `
-      <span class="field-label" style="margin:0; font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.05em;">Comparator Action</span>
-    `;
+
+    const headerTitle = document.createElement('span');
+    headerTitle.className = 'field-label';
+    headerTitle.style.cssText = 'margin:0; font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.05em;';
+    headerTitle.textContent = 'Comparator Action';
+
+    const clearAllBtn = document.createElement('button');
+    clearAllBtn.style.cssText = 'font-size:0.65rem; color:#ef4444; background:none; border:none; cursor:pointer; font-weight:600; padding:0; display:none;';
+    clearAllBtn.textContent = '✕ Clear All';
+    clearAllBtn.title = 'Hapus semua aturan aksi pasang (Kembali ke Default Compare All)';
+    clearAllBtn.onclick = (e) => {
+      e.preventDefault();
+      node.properties.comparator_rules = [];
+      window.App.saveCanvas();
+      renderComparatorRules();
+      window.App.showToast('Semua aturan aksi telah dihapus (Default Compare All).', 'info');
+    };
+
+    actionHeader.append(headerTitle, clearAllBtn);
     actionGroup.appendChild(actionHeader);
 
     const rulesContainer = document.createElement('div');
@@ -48,36 +71,60 @@
       rulesContainer.innerHTML = '';
       const rules = node.properties.comparator_rules || [];
       if (rules.length === 0) {
+        clearAllBtn.style.display = 'none';
         const hint = document.createElement('div');
-        hint.style.cssText = 'font-size:0.7rem; color:var(--text-muted); text-align:center; padding:2px; font-style:italic;';
-        hint.textContent = 'Default aksi pasang terdeteksi: Compare';
+        hint.style.cssText = 'font-size:0.7rem; color:var(--text-muted); text-align:center; padding:6px 2px; font-style:italic; border:1px dashed var(--border); border-radius:4px;';
+        hint.textContent = 'Default: Compare All Pairs (Semua pasang dibandingkan)';
         rulesContainer.appendChild(hint);
       } else {
+        clearAllBtn.style.display = 'inline-block';
         rules.forEach((rule, rIdx) => {
           const rRow = document.createElement('div');
-          rRow.style.cssText = 'display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.2); border:1px solid var(--border); padding:3px 6px; border-radius:4px; font-size:0.72rem;';
+          rRow.style.cssText = 'display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.25); border:1px solid var(--border); padding:3px 6px; border-radius:4px; font-size:0.72rem; gap:6px;';
           
-          let actTxt = 'Compare';
-          if (rule.action === 'choose_src') actTxt = `Choose ${rule.src}`;
-          else if (rule.action === 'choose_target') actTxt = `Choose ${rule.target}`;
-          else if (rule.action === 'choose_annotation1') actTxt = `Choose ${rule.src}`;
-          else if (rule.action === 'choose_annotation2') actTxt = `Choose ${rule.target}`;
-
           const rLabel = document.createElement('span');
-          rLabel.style.cssText = 'color:var(--text-primary); font-weight:500; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; margin-right:4px;';
-          rLabel.textContent = `${rule.src} ↔ ${rule.target} ➔ ${actTxt}`;
+          rLabel.style.cssText = 'color:var(--text-primary); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex-shrink:0;';
+          rLabel.textContent = `${rule.src} ↔ ${rule.target}:`;
+
+          const actSel = document.createElement('select');
+          actSel.className = 'binding-select';
+          actSel.style.cssText = 'flex:1; font-size:0.7rem; padding:2px 4px; min-width:0; color:#38bdf8; font-weight:700; background:rgba(15,23,42,0.8); border:1px solid var(--border); border-radius:3px;';
+
+          const opt1 = document.createElement('option');
+          opt1.value = 'choose_src';
+          opt1.textContent = `Choose ${rule.src}`;
+          if (rule.action === 'choose_src' || rule.action === 'choose_annotation1') opt1.selected = true;
+
+          const opt2 = document.createElement('option');
+          opt2.value = 'choose_target';
+          opt2.textContent = `Choose ${rule.target}`;
+          if (rule.action === 'choose_target' || rule.action === 'choose_annotation2') opt2.selected = true;
+
+          const opt3 = document.createElement('option');
+          opt3.value = 'compare';
+          opt3.textContent = 'Compare';
+          if (rule.action === 'compare' || !rule.action) opt3.selected = true;
+
+          actSel.append(opt1, opt2, opt3);
+
+          actSel.onchange = () => {
+            rule.action = actSel.value;
+            window.App.saveCanvas();
+            window.App.showToast(`Aksi ${rule.src} ↔ ${rule.target} diubah ke '${actSel.options[actSel.selectedIndex].text}' dan tersimpan!`, 'success');
+          };
 
           const rDelBtn = document.createElement('button');
           rDelBtn.className = 'node-close-btn';
           rDelBtn.textContent = '×';
-          rDelBtn.style.cssText = 'font-size:0.9rem; padding:0 3px; color:#ef4444; background:none; border:none; cursor:pointer;';
+          rDelBtn.title = 'Hapus Aturan Aksi Ini';
+          rDelBtn.style.cssText = 'font-size:0.9rem; padding:0 3px; color:#ef4444; background:none; border:none; cursor:pointer; flex-shrink:0;';
           rDelBtn.onclick = () => {
             node.properties.comparator_rules.splice(rIdx, 1);
             window.App.saveCanvas();
             renderComparatorRules();
           };
 
-          rRow.append(rLabel, rDelBtn);
+          rRow.append(rLabel, actSel, rDelBtn);
           rulesContainer.appendChild(rRow);
         });
       }
@@ -90,8 +137,6 @@
     const selectsRow = document.createElement('div');
     selectsRow.style.cssText = 'display:flex; gap:4px; align-items:center;';
 
-    const annoPinsOnly = inputPins.filter(p => p.startsWith('annotation'));
-
     const srcSel = document.createElement('select');
     srcSel.className = 'binding-select';
     srcSel.style.cssText = 'flex:1; font-size:0.7rem; padding:2px; min-width:0;';
@@ -102,18 +147,21 @@
 
     const actionSel = document.createElement('select');
     actionSel.className = 'binding-select';
-    actionSel.style.cssText = 'flex:1.2; font-size:0.7rem; padding:2px; min-width:0;';
+    actionSel.style.cssText = 'flex:1; font-size:0.7rem; padding:2px; min-width:0;';
 
     const updateSelectOptions = () => {
+      const currentPins = (node.properties.input_pins || []).filter(p => p.startsWith('annotation'));
       srcSel.innerHTML = '';
       targetSel.innerHTML = '';
-      annoPinsOnly.forEach(p => {
+      currentPins.forEach(p => {
         const opt1 = document.createElement('option');
-        opt1.value = p; opt1.textContent = p;
+        opt1.value = p; 
+        opt1.textContent = p;
         srcSel.appendChild(opt1);
 
         const opt2 = document.createElement('option');
-        opt2.value = p; opt2.textContent = p;
+        opt2.value = p; 
+        opt2.textContent = p;
         targetSel.appendChild(opt2);
       });
       if (targetSel.options.length > 1) {
@@ -141,6 +189,7 @@
 
     srcSel.onchange = updateActionOptions;
     targetSel.onchange = updateActionOptions;
+
     updateSelectOptions();
 
     const addRuleBtn = document.createElement('button');
@@ -154,7 +203,7 @@
       const aVal = actionSel.value;
       if (!sVal || !tVal) return;
       if (sVal === tVal) {
-        window.App.showToast('Source dan target annotation harus berbeda.', 'error');
+        window.App.showToast('Source 1 dan Source 2 annotation harus berbeda.', 'error');
         return;
       }
       if (!node.properties.comparator_rules) node.properties.comparator_rules = [];
@@ -165,6 +214,7 @@
 
       node.properties.comparator_rules.push({ src: sVal, target: tVal, action: aVal });
       window.App.saveCanvas();
+      window.App.showToast(`Aturan aksi ${sVal} ↔ ${tVal} ditambahkan dan tersimpan!`, 'success');
       renderComparatorRules();
     };
 

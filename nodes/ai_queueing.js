@@ -3,6 +3,7 @@
     worker_count: 1,
     max_retries: 3,
     paused: false,
+    progress_pct: 0,
     last_preview: null,
     last_logs: null,
     preview_width: 320,
@@ -31,6 +32,95 @@
       outputs.push({ name: `worker_input_${i}`, label: `Worker Input ${i}` });
     }
 
+    // --- Floating Progress Banner Above Node ---
+    const pct = typeof node.properties.progress_pct === 'number' 
+      ? Math.min(100, Math.max(0, node.properties.progress_pct))
+      : (node.properties.last_logs && (node.properties.last_logs.includes('finished') || node.properties.last_logs.includes('Queue finished')) ? 100 : 0);
+    const isProcessing = !!node.properties.is_processing;
+    const isPaused = !!node.properties.paused;
+    const hasError = !!node.properties._has_error;
+
+    const topProgress = document.createElement('div');
+    topProgress.className = 'ai-queueing-top-progress';
+    topProgress.style.cssText = `
+      position: absolute;
+      top: -36px;
+      left: 0;
+      right: 0;
+      height: 28px;
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid ${hasError ? '#ef4444' : isPaused ? '#f59e0b' : isProcessing ? '#3b82f6' : pct === 100 ? '#10b981' : 'var(--border)'};
+      border-radius: 8px;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5), 0 0 12px ${hasError ? 'rgba(239, 68, 68, 0.4)' : isProcessing ? 'rgba(59, 130, 246, 0.4)' : 'transparent'};
+      z-index: 10;
+      pointer-events: none;
+      font-size: 0.72rem;
+      font-weight: 700;
+      box-sizing: border-box;
+    `;
+
+    // Left Status Label
+    const statusLabel = document.createElement('div');
+    statusLabel.style.cssText = 'display:flex; align-items:center; gap:5px; white-space:nowrap; flex-shrink:0;';
+    if (hasError) {
+      statusLabel.style.color = '#f87171';
+      statusLabel.innerHTML = '⚠️ Error';
+    } else if (isPaused) {
+      statusLabel.style.color = '#fbbf24';
+      statusLabel.innerHTML = '⏸️ Paused';
+    } else if (isProcessing) {
+      statusLabel.style.color = '#38bdf8';
+      const procInfo = (typeof node.properties.processed_count === 'number' && typeof node.properties.total_count === 'number' && node.properties.total_count > 0)
+        ? ` (${node.properties.processed_count}/${node.properties.total_count})`
+        : '';
+      statusLabel.innerHTML = `<span class="processing-spinner" style="width:7px; height:7px; border:1.5px solid #38bdf8; border-top-color:transparent; border-radius:50%; display:inline-block; vertical-align:middle; animation: spin 1s linear infinite;"></span> Queueing${procInfo}...`;
+    } else if (pct === 100) {
+      statusLabel.style.color = '#34d399';
+      statusLabel.innerHTML = '✓ Complete';
+    } else {
+      statusLabel.style.color = 'var(--text-muted)';
+      statusLabel.innerHTML = '⚡ Queue Progress';
+    }
+
+    // Center Progress Track
+    const track = document.createElement('div');
+    track.style.cssText = 'flex:1; height:6px; background:rgba(255,255,255,0.08); border-radius:3px; overflow:hidden; border:1px solid rgba(255,255,255,0.05); min-width:40px;';
+
+    const fill = document.createElement('div');
+    const fillBg = hasError ? '#ef4444' : isPaused ? '#f59e0b' : pct === 100 ? '#10b981' : 'linear-gradient(90deg, #3b82f6, #10b981)';
+    fill.style.cssText = `
+      width: ${pct}%;
+      height: 100%;
+      background: ${fillBg};
+      border-radius: 3px;
+      transition: width 0.3s ease;
+      box-shadow: ${isProcessing ? '0 0 8px rgba(56, 189, 248, 0.6)' : 'none'};
+    `;
+    track.appendChild(fill);
+
+    // Right Percentage Label
+    const pctLabel = document.createElement('div');
+    const pctColor = hasError ? '#f87171' : isPaused ? '#fbbf24' : pct === 100 ? '#34d399' : isProcessing ? '#38bdf8' : 'var(--text-muted)';
+    pctLabel.style.cssText = `
+      color: ${pctColor};
+      font-weight: 800;
+      font-family: monospace;
+      font-size: 0.78rem;
+      min-width: 38px;
+      text-align: right;
+      flex-shrink: 0;
+    `;
+    pctLabel.textContent = `${Math.round(pct)}%`;
+
+    topProgress.append(statusLabel, track, pctLabel);
+    el.appendChild(topProgress);
+
     const pins = window.App.createPinsLayout(node, inputs, outputs);
     body.appendChild(pins);
 
@@ -50,14 +140,18 @@
     
     const pauseBtn = document.createElement('button');
     pauseBtn.className = 'btn';
-    pauseBtn.style.cssText = 'flex:1; padding:4px 10px; font-size:0.75rem; display:flex; align-items:center; justify-content:center; gap:6px; font-weight:700;';
+    pauseBtn.style.cssText = 'flex:1; padding:4px 10px; font-size:0.75rem; display:flex; align-items:center; justify-content:center; gap:6px; font-weight:700; transition:all 0.15s ease;';
+    
     if (node.properties.paused) {
       pauseBtn.innerHTML = '🟢 Resume';
       pauseBtn.style.background = '#10b981';
+      pauseBtn.title = 'Lanjutkan antrean AI';
     } else {
       pauseBtn.innerHTML = '⏸️ Pause';
-      pauseBtn.style.background = '#ef4444';
+      pauseBtn.style.background = isProcessing ? '#ef4444' : '#374151';
+      pauseBtn.title = isProcessing ? 'Jeda antrean AI yang sedang berjalan' : 'Jeda antrean';
     }
+    
     pauseBtn.onclick = async (e) => {
       e.preventDefault();
       node.properties.paused = !node.properties.paused;

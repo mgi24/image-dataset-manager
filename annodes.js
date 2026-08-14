@@ -389,6 +389,9 @@
     // Initial render
     renderAll();
 
+    // Check if a flow session is currently running on the server (e.g. after page refresh)
+    await checkActiveFlowSession();
+
     // Bind window popstate to support browser Back/Forward tab switching
     window.addEventListener('popstate', async () => {
       const path = window.location.pathname.substring(1);
@@ -932,6 +935,17 @@
     title.className = 'node-header-title';
     title.textContent = node.type.toUpperCase().replace('_', ' ');
 
+    if (node.type === 'ai_queueing') {
+      const pct = typeof node.properties.progress_pct === 'number' 
+        ? Math.min(100, Math.max(0, node.properties.progress_pct)) 
+        : (node.properties.last_logs && (node.properties.last_logs.includes('finished') || node.properties.last_logs.includes('Queue finished')) ? 100 : 0);
+      const headerBadge = document.createElement('span');
+      headerBadge.className = 'ai-queue-header-pct';
+      headerBadge.style.cssText = 'margin-left:6px; padding:1px 6px; border-radius:10px; font-size:0.68rem; font-weight:700; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);';
+      headerBadge.textContent = `${Math.round(pct)}%`;
+      title.appendChild(headerBadge);
+    }
+
     const rightControls = document.createElement('div');
     rightControls.style.cssText = 'display:flex; align-items:center; gap:6px;';
 
@@ -1290,7 +1304,9 @@
   }
 
   // --- Save / Load Graph Layout State ---
-  async function saveCanvas() {
+  let _saveCanvasTimeout = null;
+
+  async function _executeSaveCanvas() {
     const payload = {
       nodes: JSON.stringify(_nodes),
       connections: JSON.stringify(_connections)
@@ -1302,6 +1318,22 @@
         body: JSON.stringify(payload)
       });
     } catch (e) { console.error('Failed to save canvas to database', e); }
+  }
+
+  function saveCanvas(immediate = false) {
+    if (immediate) {
+      if (_saveCanvasTimeout) {
+        clearTimeout(_saveCanvasTimeout);
+        _saveCanvasTimeout = null;
+      }
+      return _executeSaveCanvas();
+    }
+
+    if (_saveCanvasTimeout) clearTimeout(_saveCanvasTimeout);
+    _saveCanvasTimeout = setTimeout(() => {
+      _saveCanvasTimeout = null;
+      _executeSaveCanvas();
+    }, 400);
   }
 
   async function loadCanvas() {
@@ -1455,9 +1487,12 @@
       if (nodeEl) {
         nodeEl.classList.remove('processing-glow');
       }
-      _flowLogState.completedNodes++;
-      const pct = Math.min(99, Math.round((_flowLogState.completedNodes / Math.max(1, _flowLogState.totalNodes)) * 100));
-      updateFlowProgress(pct, `Finished node ${ev.node_id}`);
+      const n = _nodes.find(node => node.id === ev.node_id);
+      if (n && n.type !== 'folder' && n.type !== 'single_image' && n.type !== 'ai_decision') {
+        _flowLogState.completedNodes++;
+        const pct = Math.min(99, Math.round((_flowLogState.completedNodes / Math.max(1, _flowLogState.totalNodes)) * 100));
+        updateFlowProgress(pct, `Finished node ${ev.node_id}`);
+      }
 
     } else if (ev.type === 'preview') {
       const nodeId = ev.node_id;
@@ -1467,7 +1502,7 @@
         node.properties.last_preview = previewData;
         node.properties.last_logs = ev.logs;
 
-        if (node.type === 'preview' || node.type === 'overlap_comparator') {
+        if (node.type === 'preview' || node.type === 'overlap_comparator' || node.type === 'ai_queueing') {
           renderPreviewContent(nodeId, previewData);
           
           const nodeEl = document.getElementById(nodeId);
@@ -1504,32 +1539,98 @@
         } else {
           appendFlowLogLine(`[OUTPUT] Generated result for ${node.type.toUpperCase()} (${nodeId})`, 'success');
         }
-        
-        saveCanvas();
       }
     } else if (ev.type === 'chat_history_update') {
       const nodeId = ev.node_id;
       const node = _nodes.find(n => n.id === nodeId);
       if (node) {
         node.properties.last_chat_history = ev.chat_history;
-        saveCanvas();
-        renderChatHistory(nodeId);
+        if (typeof window.App.renderChatHistory === 'function') {
+          window.App.renderChatHistory(nodeId);
+        }
       }
     } else if (ev.type === 'node_state_update') {
       const nodeId = ev.node_id;
       const node = _nodes.find(n => n.id === nodeId);
       if (node) {
         Object.assign(node.properties, ev.properties);
-        saveCanvas();
         refreshNodeDOM(node);
       }
+    } else if (ev.type === 'llm_log') {
+      showFlowLogWindow();
+      const consoleEl = document.getElementById('flow-log-console');
+      if (consoleEl) {
+        const timeStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
+        
+        if (ev.sub_type === 'request') {
+          const block = document.createElement('div');
+          block.className = 'log-llm-block-request';
+          block.style.cssText = 'margin: 6px 0; border: 1px solid rgba(99, 102, 241, 0.4); border-radius: 6px; padding: 6px 8px; background: rgba(15, 23, 42, 0.85); font-family: inherit; font-size: 0.72rem; line-height: 1.4; color: #e2e8f0;';
+          
+          const header = document.createElement('div');
+          header.style.cssText = 'color: #818cf8; font-weight: bold; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;';
+          header.innerHTML = `<span>🚀 [LLM RAW REQUEST] ${ev.model || 'Model'}</span><span style="font-size:0.65rem; color:var(--text-muted);">${timeStr}</span>`;
+          
+          const details = document.createElement('details');
+          details.open = true;
+          
+          const summary = document.createElement('summary');
+          summary.style.cssText = 'cursor: pointer; color: #38bdf8; font-size: 0.7rem; outline: none; margin-bottom: 4px; user-select: none; font-family: "JetBrains Mono", Consolas, monospace;';
+          summary.textContent = `📍 URL: ${ev.url || ''} | Method: ${ev.method || ''} | Images: ${ev.image_count || 0}`;
+          
+          const rawPre = document.createElement('pre');
+          rawPre.style.cssText = 'white-space: pre-wrap; word-break: break-word; background: #070a13; border: 1px solid rgba(255,255,255,0.06); padding: 8px; border-radius: 4px; margin: 4px 0 0 0; color: #cbd5e1; max-height: 220px; overflow-y: auto; font-family: "JetBrains Mono", Consolas, monospace; font-size: 0.68rem;';
+          rawPre.textContent = ev.raw_payload || ev.prompt || '';
+          
+          details.append(summary, rawPre);
+          block.append(header, details);
+          consoleEl.appendChild(block);
+        } else if (ev.sub_type === 'response') {
+          const block = document.createElement('div');
+          block.className = 'log-llm-block-response';
+          block.style.cssText = 'margin: 4px 0 8px 0; border: 1px solid rgba(52, 211, 153, 0.4); border-radius: 6px; padding: 6px 8px; background: rgba(6, 78, 59, 0.15); font-family: inherit; font-size: 0.72rem; line-height: 1.4; color: #e2e8f0;';
+          
+          const header = document.createElement('div');
+          header.style.cssText = 'color: #34d399; font-weight: bold; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;';
+          header.innerHTML = `<span>📥 [LLM RAW RESPONSE] ${ev.model || 'Model'}</span><span style="font-size:0.65rem; color:var(--text-muted);">${timeStr}</span>`;
+          
+          const details = document.createElement('details');
+          details.open = true;
+          
+          const summary = document.createElement('summary');
+          summary.style.cssText = 'cursor: pointer; color: #6ee7b7; font-size: 0.7rem; outline: none; margin-bottom: 4px; user-select: none; font-family: "JetBrains Mono", Consolas, monospace;';
+          summary.textContent = `Response received (length: ${(ev.raw_response || '').length} chars)`;
+          
+          const rawPre = document.createElement('pre');
+          rawPre.style.cssText = 'white-space: pre-wrap; word-break: break-word; background: #070a13; border: 1px solid rgba(255,255,255,0.06); padding: 8px; border-radius: 4px; margin: 4px 0 0 0; color: #a7f3d0; max-height: 200px; overflow-y: auto; font-family: "JetBrains Mono", Consolas, monospace; font-size: 0.68rem;';
+          rawPre.textContent = ev.raw_response || '';
+          
+          details.append(summary, rawPre);
+          block.append(header, details);
+          consoleEl.appendChild(block);
+        } else if (ev.sub_type === 'error') {
+          appendFlowLogLine(`[LLM ERROR] ${ev.model || ''}: ${ev.error || ''}`, 'error');
+        }
+        
+        consoleEl.scrollTop = consoleEl.scrollHeight;
+      }
+    } else if (ev.type === 'stopped') {
+      setFlowButtonState(false);
+      appendFlowLogLine(`[STOPPED] ${ev.message || 'Flow force stopped.'}`, 'error');
+      showToast('Flow berhasil dihentikan oleh pengguna.', 'info');
+      document.querySelectorAll('.node').forEach(el => {
+        el.classList.remove('processing-glow', 'preview-pulse-glow');
+      });
+      saveCanvas();
     } else if (ev.type === 'done') {
+      setFlowButtonState(false);
       const statusText = ev.is_folder_mode ? `Folder Image ${ev.current_index + 1}/${ev.total_images}: ${ev.filename}` : `Completed: ${ev.filename || 'Flow Done'}`;
       updateFlowProgress(100, statusText);
       appendFlowLogLine(`[DONE] ${statusText}`, 'success');
       showToast(`Berhasil memproses: ${ev.filename || ''}`, 'success');
       saveCanvas();
     } else if (ev.type === 'error') {
+      setFlowButtonState(false);
       appendFlowLogLine(`[ERROR] ${ev.message}`, 'error');
       showToast(ev.message || 'Terjadi kesalahan saat memproses flow.', 'error');
       // If we know which node errored, mark it red
@@ -1549,11 +1650,132 @@
     }
   }
 
+  // --- Flow Execution Control (Run / Stop & Reconnect) ---
+  let _isFlowRunning = false;
+
+  function setFlowButtonState(isRunning) {
+    _isFlowRunning = !!isRunning;
+    const btn = document.getElementById('flow-run-btn');
+    const icon = document.getElementById('flow-run-icon');
+    const text = document.getElementById('flow-run-text');
+    if (!btn) return;
+
+    if (_isFlowRunning) {
+      btn.classList.add('btn-stop');
+      btn.title = 'Hentikan proses flow (Force Stop)';
+      if (text) text.textContent = 'Stop Flow';
+      if (icon) {
+        icon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>';
+      }
+    } else {
+      btn.classList.remove('btn-stop');
+      btn.title = 'Jalankan flow auto-annotation';
+      if (text) text.textContent = 'Run Flow';
+      if (icon) {
+        icon.innerHTML = '<path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>';
+      }
+    }
+  }
+
+  window.toggleFlow = async function () {
+    if (_isFlowRunning) {
+      await window.stopFlow();
+    } else {
+      await window.runFlow();
+    }
+  };
+
+  window.stopFlow = async function () {
+    const text = document.getElementById('flow-run-text');
+    if (text) text.textContent = 'Stopping...';
+    showToast('Menghentikan proses flow...', 'info');
+    appendFlowLogLine('[STOPPING] Mengirim sinyal stop ke server...', 'info');
+    try {
+      await fetch('/api/stop-flow', { method: 'POST' });
+    } catch (err) {
+      console.warn('Failed to call stop-flow:', err);
+    }
+    setFlowButtonState(false);
+    document.querySelectorAll('.node').forEach(el => {
+      el.classList.remove('processing-glow', 'preview-pulse-glow');
+    });
+  };
+
+  async function checkActiveFlowSession() {
+    try {
+      const r = await fetch('/api/flow-session');
+      const d = await r.json();
+      if (d && d.is_running) {
+        console.log('Active flow session detected on server! Reattaching...');
+        setFlowButtonState(true);
+        showFlowLogWindow();
+        appendFlowLogLine('=== REATTACHED TO ACTIVE FLOW SESSION ===', 'info');
+        showToast('Menyambung kembali ke proses flow yang sedang berjalan...', 'info');
+        reattachFlowStream();
+      }
+    } catch (e) {
+      console.warn('Failed to check flow session:', e);
+    }
+  }
+
+  async function reattachFlowStream() {
+    try {
+      const r = await fetch('/api/flow-stream');
+      if (!r.ok) return;
+
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line);
+            await handleFlowEvent(ev);
+          } catch (err) {
+            console.error('Failed to parse event line:', line, err);
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        try {
+          const ev = JSON.parse(buffer);
+          await handleFlowEvent(ev);
+        } catch (err) {
+          console.error('Failed to parse trailing buffer:', buffer, err);
+        }
+      }
+    } catch (e) {
+      console.error('Flow stream error:', e);
+    } finally {
+      try {
+        const sess = await fetch('/api/flow-session').then(r => r.json());
+        if (!sess.is_running) {
+          setFlowButtonState(false);
+        }
+      } catch (e) {
+        setFlowButtonState(false);
+      }
+    }
+  }
+
   // --- Execute Flow (Run Flow) ---
   window.runFlow = async function (runOnlyNodes = null) {
+    setFlowButtonState(true);
     showFlowLogWindow();
     _flowLogState.completedNodes = 0;
-    _flowLogState.totalNodes = runOnlyNodes ? runOnlyNodes.length : _nodes.length;
+    const targetNodesForProgress = runOnlyNodes ? _nodes.filter(n => runOnlyNodes.includes(n.id)) : _nodes;
+    const progressNodes = targetNodesForProgress.filter(n => n.type !== 'folder' && n.type !== 'single_image' && n.type !== 'ai_decision');
+    _flowLogState.totalNodes = progressNodes.length;
     updateFlowProgress(5, 'Initializing flow execution...');
     appendFlowLogLine('=== RUN FLOW STARTED ===', 'info');
     showToast('Menjalankan flow auto-annotation...', 'info');
@@ -1685,6 +1907,15 @@
       document.querySelectorAll('.node').forEach(el => {
         el.classList.remove('processing-glow', 'preview-pulse-glow');
       });
+    } finally {
+      try {
+        const sess = await fetch('/api/flow-session').then(r => r.json());
+        if (!sess.is_running) {
+          setFlowButtonState(false);
+        }
+      } catch (e) {
+        setFlowButtonState(false);
+      }
     }
   };
 
@@ -1721,9 +1952,9 @@
     const overlay = document.createElement('div');
     overlay.id = 'check-result-popup-overlay';
     overlay.style.cssText = `
-      position: fixed; inset: 0; z-index: 9999;
+      position: fixed; inset: 0; z-index: 11000;
       display: flex; align-items: center; justify-content: center;
-      background: rgba(0,0,0,0.6); backdrop-filter: blur(4px);
+      background: rgba(0,0,0,0.6);
     `;
 
     const isGoogle = url && (url.includes('googleapis') || url.includes('generativelanguage'));

@@ -84,9 +84,65 @@
       label.textContent = msg.role === 'user' ? 'Prompt' : (msg.role === 'error' ? 'Parsing Error Report' : 'AI Assistant');
       bubble.appendChild(label);
 
+      let rawContent = msg.content || '';
+      
+      // Render Thinking block directly if thinking process is included in output (supports real-time streaming)
+      let thinkingPart = '';
+      let responsePart = rawContent;
+
+      if (rawContent.includes('THINKING:\n') || rawContent.startsWith('THINKING:')) {
+        if (rawContent.includes('RESPONSE:\n')) {
+          const parts = rawContent.split('RESPONSE:\n');
+          thinkingPart = parts[0].replace(/THINKING:\s*/i, '').trim();
+          responsePart = parts.slice(1).join('RESPONSE:\n').trim();
+        } else if (rawContent.includes('RESPONSE:')) {
+          const parts = rawContent.split('RESPONSE:');
+          thinkingPart = parts[0].replace(/THINKING:\s*/i, '').trim();
+          responsePart = parts.slice(1).join('RESPONSE:').trim();
+        } else {
+          // While thinking is actively streaming in real-time (response has not started yet)
+          thinkingPart = rawContent.replace(/THINKING:\s*/i, '').trim();
+          responsePart = '';
+        }
+      } else if (rawContent.includes('<think>')) {
+        const parts = rawContent.split('<think>');
+        const beforeThink = parts[0].trim();
+        const rest = parts[1];
+        if (rest.includes('</think>')) {
+          const thinkParts = rest.split('</think>');
+          thinkingPart = thinkParts[0].trim();
+          responsePart = (beforeThink + ' ' + thinkParts[1].trim()).trim();
+        } else {
+          // Mid-stream before </think> closing tag
+          thinkingPart = rest.trim();
+          responsePart = beforeThink;
+        }
+      }
+
+      if (thinkingPart) {
+        const thinkBox = document.createElement('div');
+        thinkBox.style.cssText = 'margin: 6px 0 8px 0; border: 1px dashed rgba(56, 189, 248, 0.4); border-radius: 6px; padding: 6px 8px; background: rgba(15, 23, 42, 0.7); font-size: 0.72rem;';
+        
+        const thinkHeader = document.createElement('div');
+        thinkHeader.style.cssText = 'color: #38bdf8; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 4px;';
+        thinkHeader.innerHTML = '💭 AI Thinking Process:';
+        
+        const thinkTxt = document.createElement('div');
+        thinkTxt.className = 'ai-thinking-text';
+        thinkTxt.style.cssText = 'white-space: pre-wrap; word-break: break-word; color: var(--text-secondary); margin-top: 4px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 0.68rem; line-height: 1.4; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.06); max-height: 250px; overflow-y: auto;';
+        thinkTxt.textContent = thinkingPart;
+
+        thinkBox.append(thinkHeader, thinkTxt);
+        bubble.appendChild(thinkBox);
+        
+        // Auto scroll thinking box to bottom
+        thinkTxt.scrollTop = thinkTxt.scrollHeight;
+      }
+      rawContent = responsePart;
+
       const txt = document.createElement('div');
       txt.style.cssText = 'white-space:pre-wrap; word-break:break-word;';
-      txt.textContent = msg.content || '';
+      txt.textContent = rawContent;
       bubble.appendChild(txt);
 
       if (msg.role === 'user' && Array.isArray(msg.images) && msg.images.length > 0) {
@@ -116,6 +172,12 @@
     });
 
     container.scrollTop = container.scrollHeight;
+    requestAnimationFrame(() => {
+      container.querySelectorAll('.ai-thinking-text').forEach(el => {
+        el.scrollTop = el.scrollHeight;
+      });
+      container.scrollTop = container.scrollHeight;
+    });
   };
 
   window.App.refreshAiDecisionRules = async function(nodeId) {
@@ -347,13 +409,33 @@
 
     const populateModels = () => {
       selectEl.innerHTML = '';
-      window.App.getAiModels().forEach(m => {
+      const models = window.App.getAiModels() || [];
+      if (models.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '(No models available - check Settings)';
+        opt.disabled = true;
+        opt.selected = true;
+        selectEl.appendChild(opt);
+        node.properties.model = '';
+        return;
+      }
+
+      models.forEach(m => {
         const opt = document.createElement('option');
         opt.value = m;
         opt.textContent = m;
         if (m === node.properties.model) opt.selected = true;
         selectEl.appendChild(opt);
       });
+
+      // If node model is empty or not in the available models list, select first model
+      if (!node.properties.model || !models.includes(node.properties.model)) {
+        node.properties.model = models[0];
+        selectEl.value = models[0];
+      } else {
+        selectEl.value = node.properties.model;
+      }
     };
     populateModels();
 

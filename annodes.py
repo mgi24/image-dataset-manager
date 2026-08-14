@@ -1,4 +1,5 @@
 import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import sys
 import shutil
 import json
@@ -17,6 +18,16 @@ import threading
 import queue
 import concurrent.futures
 import requests
+
+# Pre-import heavy AI dependencies at top-level to prevent thread-safety/circular import race conditions on first run
+try:
+    import torch
+    import torchvision
+    import torchvision.transforms
+    from ultralytics import YOLO
+    from ultralytics.models.sam import SAM3SemanticPredictor
+except Exception as _e_preload:
+    print(f"[PRELOAD WARNING] Failed to eager-import AI frameworks: {_e_preload}")
 
 # Parse command line args
 parser = argparse.ArgumentParser(description="Annodes Server")
@@ -47,14 +58,22 @@ _yolo_model_lock = threading.Lock()
 def _get_yolo_model(model_name: str, model_path: str, device: str):
     global _yolo_models
     key = (model_name, device)
-    if key not in _yolo_models:
-        with _yolo_model_lock:
-            if key not in _yolo_models:
-                from ultralytics import YOLO
-                yolo = YOLO(model_path)
-                yolo.to(device)
-                _yolo_models[key] = yolo
-    return _yolo_models[key]
+    with _yolo_model_lock:
+        if key in _yolo_models:
+            model = _yolo_models[key]
+            # Check if cached model is corrupted or missing expected PyTorch attributes
+            try:
+                if not hasattr(model, 'model') or model.model is None or not hasattr(model.model, 'args'):
+                    _yolo_models.pop(key, None)
+            except Exception:
+                _yolo_models.pop(key, None)
+
+        if key not in _yolo_models:
+            from ultralytics import YOLO
+            yolo = YOLO(model_path)
+            yolo.to(device)
+            _yolo_models[key] = yolo
+        return _yolo_models[key]
 
 # SAM3 model cache
 _sam3_predictors = {}
@@ -62,23 +81,33 @@ _sam3_model_lock = threading.Lock()
 
 def _get_sam3_predictor(model_name: str, model_path: str, device: str, conf: float):
     global _sam3_predictors
-    key = (model_name, device, conf)
-    if key not in _sam3_predictors:
-        with _sam3_model_lock:
-            if key not in _sam3_predictors:
-                from ultralytics.models.sam import SAM3SemanticPredictor
-                overrides = dict(
-                    conf=conf,
-                    task="segment",
-                    mode="predict",
-                    model=model_path,
-                    save=False,
-                    device=device,
-                    half=False,
-                    verbose=True
-                )
-                predictor = SAM3SemanticPredictor(overrides=overrides)
-                _sam3_predictors[key] = predictor
+    key = (model_name, device)
+    with _sam3_model_lock:
+        if key not in _sam3_predictors:
+            from ultralytics.models.sam import SAM3SemanticPredictor
+            use_half = "cuda" in device.lower()
+            overrides = dict(
+                conf=conf,
+                task="segment",
+                mode="predict",
+                model=model_path,
+                save=False,
+                device=device,
+                half=use_half,
+                verbose=True
+            )
+            predictor = SAM3SemanticPredictor(overrides=overrides)
+            _sam3_predictors[key] = predictor
+        else:
+            predictor = _sam3_predictors[key]
+            if hasattr(predictor, 'args'):
+                if isinstance(predictor.args, dict):
+                    predictor.args['conf'] = conf
+                else:
+                    try:
+                        setattr(predictor.args, 'conf', conf)
+                    except Exception:
+                        pass
     return _sam3_predictors[key]
 
 # Models
@@ -143,7 +172,7 @@ def init_db():
         
     cursor.execute("SELECT COUNT(*) FROM ai_decision_config WHERE key = 'models'")
     if cursor.fetchone()[0] == 0:
-        cursor.execute("INSERT INTO ai_decision_config (key, value) VALUES ('models', '[\"gpt-4o\", \"gpt-4-turbo\", \"claude-3-5-sonnet\", \"llama3\"]')")
+        cursor.execute("INSERT INTO ai_decision_config (key, value) VALUES ('models', '[]')")
 
     # Seed flow state
     cursor.execute("SELECT COUNT(*) FROM flow_state")
@@ -420,7 +449,7 @@ def get_ai_decision_config():
         conn.close()
         
         endpoints = json.loads(endpoints_row[0]) if endpoints_row else []
-        models = json.loads(models_row[0]) if models_row else ["gpt-4o", "gpt-4-turbo", "claude-3-5-sonnet", "llama3"]
+        models = json.loads(models_row[0]) if models_row else []
         return {"endpoints": endpoints, "models": models}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -450,105 +479,671 @@ def pause_toggle(payload: PauseToggleRequest):
     _paused_queues[payload.node_id] = payload.paused
     return {"success": True, "paused": payload.paused}
 
-def call_vlm_api(endpoints, model_name, messages):
-    is_gemini = "gemini" in model_name.lower()
+class QueuePausedException(Exception):
+    pass
+
+class FlowStoppedException(Exception):
+    pass
+
+class FlowExecutionSession:
+    def __init__(self):
+        self.is_running = False
+        self.stopped = False
+        self.lock = threading.Lock()
+        self.events_history = []
+        self.subscribers = []
+        self.active_nodes = set()
+        self.active_http_responses = set()
+        self.progress_pct = 0
+        self.status_text = "Idle"
+        self.active_tab_id = None
+        self.thread = None
+
+    def start(self, tab_id=None):
+        with self.lock:
+            self.is_running = True
+            self.stopped = False
+            self.events_history = []
+            self.subscribers = []
+            self.active_nodes = set()
+            self.active_http_responses.clear()
+            self.progress_pct = 0
+            self.status_text = "Memulai flow..."
+            self.active_tab_id = tab_id
+
+    def register_http_response(self, res):
+        with self.lock:
+            self.active_http_responses.add(res)
+
+    def unregister_http_response(self, res):
+        with self.lock:
+            self.active_http_responses.discard(res)
+
+    def emit(self, ev):
+        with self.lock:
+            self.events_history.append(ev)
+            ev_type = ev.get("type")
+            if ev_type == "start" and ev.get("node_id"):
+                self.active_nodes.add(ev.get("node_id"))
+            elif ev_type in ("end", "error") and ev.get("node_id"):
+                self.active_nodes.discard(ev.get("node_id"))
+            elif ev_type == "node_state_update":
+                props = ev.get("properties", {})
+                if "progress_pct" in props:
+                    self.progress_pct = props["progress_pct"]
+                if "last_logs" in props:
+                    self.status_text = props["last_logs"]
+            elif ev_type == "done":
+                self.is_running = False
+                self.active_nodes.clear()
+                self.progress_pct = 100
+                self.status_text = f"Selesai: {ev.get('filename', '')}"
+            elif ev_type in ("error", "stopped"):
+                self.is_running = False
+                self.active_nodes.clear()
+                self.status_text = ev.get("message", "Dihentikan")
+
+            for q in list(self.subscribers):
+                try:
+                    q.put(ev)
+                except Exception:
+                    pass
+
+    def put(self, ev):
+        self.emit(ev)
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            
+            # Immediately close and abort all outgoing sockets to LLMs
+            for res in list(self.active_http_responses):
+                try:
+                    res.close()
+                    if hasattr(res, 'raw') and res.raw:
+                        res.raw.close()
+                except Exception:
+                    pass
+            self.active_http_responses.clear()
+
+            self.emit({"type": "stopped", "message": "Flow force stopped by user."})
+            for n_id in list(self.active_nodes):
+                self.emit({"type": "end", "node_id": n_id})
+            self.is_running = False
+            self.active_nodes.clear()
+
+    def get_status(self):
+        with self.lock:
+            return {
+                "is_running": self.is_running,
+                "stopped": self.stopped,
+                "progress_pct": self.progress_pct,
+                "status_text": self.status_text,
+                "active_nodes": list(self.active_nodes),
+                "active_tab_id": self.active_tab_id,
+                "history_count": len(self.events_history)
+            }
+
+    def subscribe(self):
+        q = queue.Queue()
+        with self.lock:
+            history_copy = list(self.events_history)
+            if self.is_running:
+                self.subscribers.append(q)
+        return q, history_copy
+
+    def unsubscribe(self, q):
+        with self.lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+_flow_session = FlowExecutionSession()
+
+@app.get("/api/flow-session")
+def get_flow_session():
+    return _flow_session.get_status()
+
+@app.post("/api/stop-flow")
+def stop_flow():
+    _paused_queues.clear()
+    _flow_session.stop()
+    return {"success": True, "message": "Flow force stopped."}
+
+@app.get("/api/flow-stream")
+def flow_stream():
+    def stream_generator():
+        q, history = _flow_session.subscribe()
+        try:
+            for ev in history:
+                yield json.dumps(ev) + "\n"
+            while _flow_session.is_running or not q.empty():
+                try:
+                    ev = q.get(timeout=0.15)
+                    yield json.dumps(ev) + "\n"
+                    if ev.get("type") in ("done", "error", "stopped"):
+                        break
+                except queue.Empty:
+                    if not _flow_session.is_running and q.empty():
+                        break
+        finally:
+            _flow_session.unsubscribe(q)
+
+    return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
+
+def call_vlm_api(endpoints, model_name, messages, on_chunk=None, on_log=None):
+    import time
+    
+    def log_ai_call(msg):
+        try:
+            with open("ai_calls.log", "a", encoding="utf-8") as f:
+                f.write(msg + "\n")
+        except Exception:
+            pass
+
+    model_name = (model_name or "").strip()
+    is_gemini_model = ("gemini" in model_name.lower()) and not any(k in model_name.lower() for k in [".gguf", "\\", "/"])
     
     url = ""
     api_key = ""
-    for ep in endpoints:
-        if is_gemini and "googleapis" in ep.get("url", ""):
-            url = ep.get("url")
-            api_key = ep.get("api_key")
-            break
-            
+    
+    # 1. Match endpoint for selected model
+    if is_gemini_model:
+        for ep in endpoints:
+            ep_url = ep.get("url", "")
+            if ep_url and ("googleapis" in ep_url or "generativelanguage" in ep_url):
+                url = ep_url
+                api_key = ep.get("api_key", "")
+                break
+        if not url:
+            if on_chunk:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent"
+            else:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    else:
+        # For non-gemini models (Qwen, Llama, custom endpoint, OpenAI, etc.), find a non-googleapis endpoint first
+        for ep in endpoints:
+            ep_url = ep.get("url", "")
+            if ep_url and "googleapis" not in ep_url and "generativelanguage" not in ep_url:
+                url = ep_url
+                api_key = ep.get("api_key", "")
+                break
+        if not url and endpoints:
+            url = endpoints[0].get("url", "")
+            api_key = endpoints[0].get("api_key", "")
+        if not url:
+            url = "https://api.openai.com/v1/chat/completions"
+
+    # Gemini Native format if model is gemini AND url is not an OpenAI-compatible endpoint
+    is_gemini_native = is_gemini_model and not ("/openai" in url.lower())
+
     if not api_key:
-        if is_gemini:
+        if is_gemini_native:
             api_key = os.environ.get("GEMINI_API_KEY", "")
         else:
             api_key = os.environ.get("OPENAI_API_KEY", "")
             
-    if not url:
-        if is_gemini:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        elif endpoints:
-            url = endpoints[0].get("url", "").rstrip("/") + "/chat/completions"
-        else:
-            url = "https://api.openai.com/v1/chat/completions"
-
-    if is_gemini and "key=" not in url and api_key:
-        url = url + f"?key={api_key}"
-
     headers = {"Content-Type": "application/json"}
-    if api_key and not is_gemini:
-        headers["Authorization"] = f"Bearer {api_key}"
 
-    if is_gemini:
+    if is_gemini_native:
+        if "key=" not in url and api_key:
+            url = url + f"?key={api_key}"
+    else:
+        # OpenAI-compatible route: ensure chat/completions suffix
+        if not any(url.rstrip("/").endswith(s) for s in ["/chat/completions", "/completions"]):
+            url_path = url.rstrip("/")
+            if not any(x in url_path.lower() for x in ["/v1", "/v2", "/api"]):
+                url = url_path + "/v1/chat/completions"
+            else:
+                url = url_path + "/chat/completions"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    method_name = 'Gemini Native' if is_gemini_native else 'OpenAI-compatible'
+    call_log = f"\n======================================\n"
+    call_log += f"[API CALL] Time  : {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+    call_log += f"[API CALL] URL   : {url}\n"
+    call_log += f"[API CALL] Model : {model_name}\n"
+    call_log += f"[API CALL] Method: {method_name}\n"
+    call_log += f"======================================"
+    print(call_log, flush=True)
+    log_ai_call(call_log)
+
+    max_retries = 3
+    total_images = 0
+    prompt_text = ""
+    for msg in messages:
+        if msg.get("content"):
+            prompt_text += f"[{msg.get('role')}]: {msg.get('content')}\n"
+        if msg.get("images"):
+            total_images += len(msg.get("images"))
+
+    if is_gemini_native:
         contents = []
+        sanitized_contents = []
         for msg in messages:
             role = "user" if msg["role"] in ("user", "error") else "model"
             parts = []
+            sanitized_parts = []
             if msg.get("content"):
                 parts.append({"text": msg["content"]})
+                sanitized_parts.append({"text": msg["content"]})
             if msg["role"] == "user" and msg.get("images"):
-                for img_b64 in msg["images"]:
+                for idx, img_b64 in enumerate(msg["images"]):
                     parts.append({
                         "inlineData": {
                             "mimeType": "image/jpeg",
                             "data": img_b64
                         }
                     })
+                    sanitized_parts.append({
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": f"<base64 image {idx+1}, {len(img_b64)} chars>"
+                        }
+                    })
             contents.append({"role": role, "parts": parts})
+            sanitized_contents.append({"role": role, "parts": sanitized_parts})
             
         payload = {"contents": contents}
+        sanitized_payload = {"contents": sanitized_contents}
         
-        has_json = False
-        for msg in messages:
-            if msg.get("content") and "json" in msg["content"].lower():
-                has_json = True
-                break
-                
+        has_json = any(msg.get("content") and "json" in msg["content"].lower() for msg in messages)
         if has_json:
-            payload["generationConfig"] = {
-                "responseMimeType": "application/json"
-            }
+            payload["generationConfig"] = {"responseMimeType": "application/json"}
+            sanitized_payload["generationConfig"] = {"responseMimeType": "application/json"}
+
+        if on_log:
+            try:
+                on_log({
+                    "sub_type": "request",
+                    "url": url,
+                    "model": model_name,
+                    "method": method_name,
+                    "image_count": total_images,
+                    "prompt": prompt_text.strip(),
+                    "raw_payload": json.dumps(sanitized_payload, indent=2, ensure_ascii=False)
+                })
+            except Exception:
+                pass
         
-        res = requests.post(url, headers=headers, json=payload, timeout=45)
-        res.raise_for_status()
-        data = res.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        return text
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                if on_chunk:
+                    # Streaming route
+                    stream_url = url
+                    if "generateContent" in stream_url and "streamGenerateContent" not in stream_url:
+                        stream_url = stream_url.replace("generateContent", "streamGenerateContent")
+                    
+                    res = requests.post(stream_url, headers=headers, json=payload, stream=True, timeout=120)
+                    _flow_session.register_http_response(res)
+                    try:
+                        res.raise_for_status()
+                        
+                        buffer = ""
+                        thinking_text = ""
+                        main_text = ""
+                        full_text = ""
+                        for chunk in res.iter_content(chunk_size=512, decode_unicode=True):
+                            if _flow_session.stopped:
+                                raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+                            if chunk:
+                                buffer += chunk
+                                while True:
+                                    start = buffer.find('{')
+                                    if start == -1:
+                                        buffer = ""
+                                        break
+                                    brace_count = 0
+                                    end = -1
+                                    for idx in range(start, len(buffer)):
+                                        char = buffer[idx]
+                                        if char == '{':
+                                            brace_count += 1
+                                        elif char == '}':
+                                            brace_count -= 1
+                                            if brace_count == 0:
+                                                end = idx
+                                                break
+                                    if end != -1:
+                                        obj_str = buffer[start:end+1]
+                                        buffer = buffer[end+1:]
+                                        try:
+                                            data = json.loads(obj_str)
+                                            if "error" in data:
+                                                raise RuntimeError(data["error"].get("message", "API Error"))
+                                            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                                            for part in parts:
+                                                if part.get("thought") is True or "thought" in part:
+                                                    thinking_text += part.get("text", "")
+                                                elif "text" in part:
+                                                    main_text += part.get("text", "")
+                                            
+                                            if thinking_text:
+                                                full_text = f"THINKING:\n{thinking_text}\n\nRESPONSE:\n{main_text}"
+                                            else:
+                                                if "<think>" in main_text:
+                                                    parts = main_text.split("<think>", 1)
+                                                    before_think = parts[0]
+                                                    rest = parts[1]
+                                                    if "</think>" in rest:
+                                                        think_parts = rest.split("</think>", 1)
+                                                        think_val = think_parts[0]
+                                                        after_think = think_parts[1]
+                                                        full_text = f"THINKING:\n{think_val.strip()}\n\nRESPONSE:\n{(before_think.strip() + ' ' + after_think.strip()).strip()}"
+                                                    else:
+                                                        full_text = f"THINKING:\n{rest.strip()}\n\nRESPONSE:\n{before_think.strip()}"
+                                                else:
+                                                    full_text = main_text
+                                            on_chunk(full_text)
+                                        except Exception as ex:
+                                            if "QueuePausedException" in str(type(ex)) or "QueuePausedException" in str(ex):
+                                                raise ex
+                                            if _flow_session.stopped or isinstance(ex, FlowStoppedException):
+                                                raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+                                    else:
+                                        break
+                    finally:
+                        _flow_session.unregister_http_response(res)
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+                    resp_log = f"[API RESPONSE] Gemini Stream Response Received (length: {len(full_text)})\n"
+                    resp_log += f"[API RESPONSE] Preview: {full_text[:300]}...\n"
+                    resp_log += f"======================================\n"
+                    print(resp_log, flush=True)
+                    log_ai_call(resp_log)
+                    if on_log:
+                        try:
+                            on_log({
+                                "sub_type": "response",
+                                "url": url,
+                                "model": model_name,
+                                "raw_response": full_text
+                            })
+                        except Exception:
+                            pass
+                    return full_text
+                else:
+                    # Non-streaming route
+                    res = requests.post(url, headers=headers, json=payload, timeout=120)
+                    _flow_session.register_http_response(res)
+                    try:
+                        if res.status_code == 429: # Rate limit
+                            time.sleep(3 * (attempt + 1))
+                            continue
+                        res.raise_for_status()
+                        data = res.json()
+                        candidate = data["candidates"][0]
+                        parts = candidate.get("content", {}).get("parts", [])
+                        
+                        thinking_text = ""
+                        main_text = ""
+                        for part in parts:
+                            if part.get("thought") is True or "thought" in part:
+                                thinking_text += part.get("text", "")
+                            elif "text" in part:
+                                if not main_text:
+                                    main_text = part.get("text", "")
+                                else:
+                                    main_text += "\n" + part.get("text", "")
+
+                        if thinking_text:
+                            text = f"THINKING:\n{thinking_text}\n\nRESPONSE:\n{main_text}"
+                        else:
+                            text = main_text
+                    finally:
+                        _flow_session.unregister_http_response(res)
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+                    resp_log = f"[API RESPONSE] Gemini Response Received (length: {len(text)})\n"
+                    resp_log += f"[API RESPONSE] Preview: {text[:300]}...\n"
+                    resp_log += f"======================================\n"
+                    print(resp_log, flush=True)
+                    log_ai_call(resp_log)
+                    if on_log:
+                        try:
+                            on_log({
+                                "sub_type": "response",
+                                "url": url,
+                                "model": model_name,
+                                "raw_response": text
+                            })
+                        except Exception:
+                            pass
+                    return text
+            except Exception as err:
+                last_error = err
+                err_log = f"[API ERROR] Gemini Attempt {attempt+1}/{max_retries} failed: {str(err)}\n"
+                print(err_log, flush=True)
+                log_ai_call(err_log)
+                if on_log:
+                    try:
+                        on_log({
+                            "sub_type": "error",
+                            "url": url,
+                            "model": model_name,
+                            "error": str(err)
+                        })
+                    except Exception:
+                        pass
+                if "QueuePausedException" in str(type(err)) or "QueuePausedException" in str(err):
+                    raise err
+                if attempt < max_retries - 1:
+                    time.sleep(3 * (attempt + 1))
+                else:
+                    raise last_error
+        fail_log = f"[API ERROR] Gemini API call failed completely.\n"
+        fail_log += f"======================================\n"
+        print(fail_log, flush=True)
+        log_ai_call(fail_log)
+        raise last_error if last_error else RuntimeError("Gemini API call failed after retries.")
     else:
         openai_messages = []
+        sanitized_openai_messages = []
         for msg in messages:
             role = "user" if msg["role"] in ("user", "error") else "assistant"
             content_list = []
+            sanitized_content_list = []
             if msg.get("content"):
                 content_list.append({"type": "text", "text": msg["content"]})
+                sanitized_content_list.append({"type": "text", "text": msg["content"]})
             if msg["role"] == "user" and msg.get("images"):
-                for img_b64 in msg["images"]:
+                for idx, img_b64 in enumerate(msg["images"]):
                     content_list.append({
                         "type": "image_url",
                         "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}
                     })
+                    sanitized_content_list.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,<image {idx+1} b64, {len(img_b64)} chars>"}
+                    })
             openai_messages.append({"role": role, "content": content_list if len(content_list) > 1 else msg.get("content", "")})
+            sanitized_openai_messages.append({"role": role, "content": sanitized_content_list if len(sanitized_content_list) > 1 else msg.get("content", "")})
             
         payload = {
             "model": model_name,
             "messages": openai_messages
         }
-        has_json = False
-        for msg in messages:
-            if msg.get("content") and "json" in msg["content"].lower():
-                has_json = True
-                break
+        sanitized_payload = {
+            "model": model_name,
+            "messages": sanitized_openai_messages
+        }
+        has_json = any(msg.get("content") and "json" in msg["content"].lower() for msg in messages)
         if has_json:
             payload["response_format"] = {"type": "json_object"}
+            sanitized_payload["response_format"] = {"type": "json_object"}
+
+        if on_log:
+            try:
+                on_log({
+                    "sub_type": "request",
+                    "url": url,
+                    "model": model_name,
+                    "method": method_name,
+                    "image_count": total_images,
+                    "prompt": prompt_text.strip(),
+                    "raw_payload": json.dumps(sanitized_payload, indent=2, ensure_ascii=False)
+                })
+            except Exception:
+                pass
             
-        res = requests.post(url, headers=headers, json=payload, timeout=45)
-        res.raise_for_status()
-        data = res.json()
-        text = data["choices"][0]["message"]["content"]
-        return text
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                if on_chunk:
+                    payload["stream"] = True
+                    res = requests.post(url, headers=headers, json=payload, stream=True, timeout=120)
+                    _flow_session.register_http_response(res)
+                    try:
+                        res.raise_for_status()
+                        
+                        reasoning_text = ""
+                        main_text = ""
+                        full_text = ""
+                        for line in res.iter_lines():
+                            if _flow_session.stopped:
+                                raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+                            if line:
+                                decoded_line = line.decode('utf-8').strip()
+                                if decoded_line.startswith("data: "):
+                                    data_str = decoded_line[6:]
+                                    if data_str == "[DONE]":
+                                        break
+                                    try:
+                                        data = json.loads(data_str)
+                                        delta = data["choices"][0]["delta"]
+                                        
+                                        reasoning_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                                        content_chunk = delta.get("content", "")
+                                        
+                                        if reasoning_chunk:
+                                            reasoning_text += reasoning_chunk
+                                        if content_chunk:
+                                            main_text += content_chunk
+                                            
+                                        if reasoning_text:
+                                            full_text = f"THINKING:\n{reasoning_text}\n\nRESPONSE:\n{main_text}"
+                                        else:
+                                            if "<think>" in main_text:
+                                                parts = main_text.split("<think>", 1)
+                                                before_think = parts[0]
+                                                rest = parts[1]
+                                                if "</think>" in rest:
+                                                    think_parts = rest.split("</think>", 1)
+                                                    think_val = think_parts[0]
+                                                    after_think = think_parts[1]
+                                                    full_text = f"THINKING:\n{think_val.strip()}\n\nRESPONSE:\n{(before_think.strip() + ' ' + after_think.strip()).strip()}"
+                                                else:
+                                                    full_text = f"THINKING:\n{rest.strip()}\n\nRESPONSE:\n{before_think.strip()}"
+                                            else:
+                                                full_text = main_text
+                                        on_chunk(full_text)
+                                    except Exception as ex:
+                                        if "QueuePausedException" in str(type(ex)) or "QueuePausedException" in str(ex):
+                                            raise ex
+                                        if _flow_session.stopped or isinstance(ex, FlowStoppedException):
+                                            raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+                    finally:
+                        _flow_session.unregister_http_response(res)
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+                    resp_log = f"[API RESPONSE] OpenAI Stream Response Received (length: {len(full_text)})\n"
+                    resp_log += f"[API RESPONSE] Preview: {full_text[:300]}...\n"
+                    resp_log += f"======================================\n"
+                    print(resp_log, flush=True)
+                    log_ai_call(resp_log)
+                    if on_log:
+                        try:
+                            on_log({
+                                "sub_type": "response",
+                                "url": url,
+                                "model": model_name,
+                                "raw_response": full_text
+                            })
+                        except Exception:
+                            pass
+                    return full_text
+                else:
+                    res = requests.post(url, headers=headers, json=payload, timeout=120)
+                    _flow_session.register_http_response(res)
+                    try:
+                        if res.status_code == 429:
+                            time.sleep(3 * (attempt + 1))
+                            continue
+                        res.raise_for_status()
+                        data = res.json()
+                        msg_obj = data["choices"][0]["message"]
+                        reasoning = msg_obj.get("reasoning_content") or msg_obj.get("reasoning")
+                        main_text = msg_obj.get("content", "")
+                        if reasoning:
+                            text = f"THINKING:\n{reasoning}\n\nRESPONSE:\n{main_text}"
+                        elif "<think>" in main_text:
+                            parts = main_text.split("<think>", 1)
+                            before_think = parts[0]
+                            rest = parts[1]
+                            if "</think>" in rest:
+                                think_parts = rest.split("</think>", 1)
+                                think_val = think_parts[0]
+                                after_think = think_parts[1]
+                                text = f"THINKING:\n{think_val.strip()}\n\nRESPONSE:\n{(before_think.strip() + ' ' + after_think.strip()).strip()}"
+                            else:
+                                text = f"THINKING:\n{rest.strip()}\n\nRESPONSE:\n{before_think.strip()}"
+                        else:
+                            text = main_text
+                    finally:
+                        _flow_session.unregister_http_response(res)
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+                    resp_log = f"[API RESPONSE] OpenAI Response Received (length: {len(text)})\n"
+                    resp_log += f"[API RESPONSE] Preview: {text[:300]}...\n"
+                    resp_log += f"======================================\n"
+                    print(resp_log, flush=True)
+                    log_ai_call(resp_log)
+                    if on_log:
+                        try:
+                            on_log({
+                                "sub_type": "response",
+                                "url": url,
+                                "model": model_name,
+                                "raw_response": text
+                            })
+                        except Exception:
+                            pass
+                    return text
+            except Exception as err:
+                last_error = err
+                err_log = f"[API ERROR] OpenAI Attempt {attempt+1}/{max_retries} failed: {str(err)}\n"
+                print(err_log, flush=True)
+                log_ai_call(err_log)
+                if on_log:
+                    try:
+                        on_log({
+                            "sub_type": "error",
+                            "url": url,
+                            "model": model_name,
+                            "error": str(err)
+                        })
+                    except Exception:
+                        pass
+                if "QueuePausedException" in str(type(err)) or "QueuePausedException" in str(err):
+                    raise err
+                if attempt < max_retries - 1:
+                    time.sleep(3 * (attempt + 1))
+                else:
+                    raise last_error
+        fail_log = f"[API ERROR] OpenAI API call failed completely.\n"
+        fail_log += f"======================================\n"
+        print(fail_log, flush=True)
+        log_ai_call(fail_log)
+        raise last_error if last_error else RuntimeError("VLM API call failed after retries.")
 
 class AICheckEndpointRequest(BaseModel):
     url: str
@@ -565,7 +1160,7 @@ def check_endpoint(payload: AICheckEndpointRequest):
     headers = {}
 
     # --- Detect provider type from URL ---
-    is_google = "googleapis.com" in url or "generativelanguage" in url
+    is_google = ("googleapis.com" in url or "generativelanguage" in url) and not ("/openai" in url.lower())
     is_ollama = "ollama" in url or "11434" in url
 
     try:
@@ -1025,6 +1620,10 @@ def process_overlap_comparator_node(node, connections_to, evaluate):
             # Multi-source overlap
             comp.sort(key=lambda d: (d["src_idx"], d["anno"]["class_id"]))
             
+            det_by_id = {det["global_idx"]: det for det in comp}
+            has_unresolved_conflict = False
+            resolved_pairs = []
+
             # Compare pairs in component
             for i_idx in range(len(comp)):
                 for j_idx in range(i_idx + 1, len(comp)):
@@ -1045,153 +1644,162 @@ def process_overlap_comparator_node(node, connections_to, evaluate):
                     action = get_rule_action(det_A["pin_name"], det_B["pin_name"])
 
                     if action == "choose_pin_a":
-                        if det_A["anno"] not in resolved_annotations:
-                            resolved_annotations.append(det_A["anno"])
+                        resolved_pairs.append((det_A, det_B, "keep_a", iou_val))
                     elif action == "choose_pin_b":
-                        if det_B["anno"] not in resolved_annotations:
-                            resolved_annotations.append(det_B["anno"])
+                        resolved_pairs.append((det_A, det_B, "keep_b", iou_val))
                     else: # action == "compare" (default)
+                        has_unresolved_conflict = True
+
+            if has_unresolved_conflict:
+                # Calculate unified bounding box across ALL detections in component
+                all_boxes = []
+                for det in comp:
+                    anno = det["anno"]
+                    coords = anno["coords"]
+                    is_seg = anno.get("is_segment", len(coords) > 4)
+                    if is_seg:
+                        xs = coords[0::2]
+                        ys = coords[1::2]
+                        if len(xs) > 0 and len(ys) > 0:
+                            all_boxes.append((min(xs)*w, min(ys)*h, max(xs)*w, max(ys)*h))
+                    else:
+                        if len(coords) >= 4:
+                            xc, yc, bw, bh = coords[0], coords[1], coords[2], coords[3]
+                            all_boxes.append(((xc - bw/2)*w, (yc - bh/2)*h, (xc + bw/2)*w, (yc + bh/2)*h))
+
+                if all_boxes:
+                    min_x = min(b[0] for b in all_boxes)
+                    min_y = min(b[1] for b in all_boxes)
+                    max_x = max(b[2] for b in all_boxes)
+                    max_y = max(b[3] for b in all_boxes)
+
+                    pad_w = (max_x - min_x) * 0.15 + 10
+                    pad_h = (max_y - min_y) * 0.15 + 10
+
+                    cx1 = int(max(0, min_x - pad_w))
+                    cy1 = int(max(0, min_y - pad_h))
+                    cx2 = int(min(w, max_x + pad_w))
+                    cy2 = int(min(h, max_y + pad_h))
+
+                    cw = cx2 - cx1
+                    ch = cy2 - cy1
+
+                    if cw > 0 and ch > 0:
+                        item_crops = []
+                        det_labels = []
+
+                        target_h = 160
+                        aspect = cw / float(ch)
+                        target_w = max(100, int(target_h * aspect))
+
+                        for idx, det in enumerate(comp):
+                            c_id = det["anno"]["class_id"]
+                            color_hex = src_classes[c_id]["color"] if c_id < len(src_classes) else "#3b82f6"
+                            c_name = src_classes[c_id]["name"] if c_id < len(src_classes) else f"Class {c_id}"
+                            bgr = hex_to_bgr(color_hex)
+                            coords = det["anno"]["coords"]
+                            is_segment = det["anno"].get("is_segment", len(coords) > 4)
+
+                            det_labels.append(f"{det['pin_label']}: {c_name}")
+
+                            # A. Generate BBox Outline Crop (Individual Image)
+                            crop_bbox = img[cy1:cy2, cx1:cx2].copy()
+                            if is_segment:
+                                pts_px = np.array([[int(coords[i]*w), int(coords[i+1]*h)] for i in range(0, len(coords), 2)], dtype=np.int32)
+                                pts_offset = pts_px - [cx1, cy1]
+                                if len(pts_offset) >= 3:
+                                    overlay = crop_bbox.copy()
+                                    cv2.fillPoly(overlay, [pts_offset], bgr)
+                                    cv2.addWeighted(overlay, 0.25, crop_bbox, 0.75, 0, crop_bbox)
+                                    cv2.polylines(crop_bbox, [pts_offset], True, bgr, 2)
+                            else:
+                                overlay = crop_bbox.copy()
+                                cv2.rectangle(overlay, (0, 0), (cw, ch), bgr, -1)
+                                cv2.addWeighted(overlay, 0.25, crop_bbox, 0.75, 0, crop_bbox)
+                                cv2.rectangle(crop_bbox, (0, 0), (cw, ch), bgr, 2)
+
+                            # B. Generate Segment Mask Crop (Individual Image)
+                            mask = np.zeros((h, w), dtype=np.uint8)
+                            if is_segment:
+                                pts_px = np.array([[int(coords[i]*w), int(coords[i+1]*h)] for i in range(0, len(coords), 2)], dtype=np.int32)
+                                if len(pts_px) >= 3:
+                                    cv2.fillPoly(mask, [pts_px], 255)
+                            else:
+                                rx1 = int((coords[0] - coords[2]/2)*w)
+                                ry1 = int((coords[1] - coords[3]/2)*h)
+                                rx2 = int((coords[0] + coords[2]/2)*w)
+                                ry2 = int((coords[1] + coords[3]/2)*h)
+                                cv2.rectangle(mask, (rx1, ry1), (rx2, ry2), 255, -1)
+
+                            masked_img = cv2.bitwise_and(img, img, mask=mask)
+                            crop_seg = masked_img[cy1:cy2, cx1:cx2].copy()
+
+                            crop_bbox_resized = cv2.resize(crop_bbox, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                            crop_seg_resized = cv2.resize(crop_seg, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+                            _, buf_bbox = cv2.imencode(".jpg", crop_bbox_resized)
+                            b64_bbox = base64.b64encode(buf_bbox).decode("utf-8")
+
+                            _, buf_seg = cv2.imencode(".jpg", crop_seg_resized)
+                            b64_seg = base64.b64encode(buf_seg).decode("utf-8")
+
+                            item_crops.append({
+                                "index": idx + 1,
+                                "pin_name": det["pin_name"],
+                                "pin_label": det["pin_label"],
+                                "class_id": c_id,
+                                "class_name": c_name,
+                                "image": b64_seg,
+                                "bbox_crop": b64_bbox,
+                                "seg_crop": b64_seg,
+                                "coords": coords,
+                                "is_segment": is_segment
+                            })
+
+                        # Add structured conflict item list for AI decision node & preview
                         conflict_pairs.append({
                             "pair_id": f"conflict-{len(conflict_pairs)+1}",
-                            "iou": round(float(iou_val), 4),
                             "action": "compare",
-                            "detection_a": {
-                                "source_pin": det_A["pin_name"],
-                                "source_label": det_A["pin_label"],
-                                "class_id": c_id_A,
-                                "class_name": c_name_A,
-                                "confidence": det_A["anno"].get("confidence"),
-                                "coords": det_A["anno"]["coords"],
-                                "is_segment": det_A["anno"].get("is_segment", len(det_A["anno"]["coords"]) > 4)
-                            },
-                            "detection_b": {
-                                "source_pin": det_B["pin_name"],
-                                "source_label": det_B["pin_label"],
-                                "class_id": c_id_B,
-                                "class_name": c_name_B,
-                                "confidence": det_B["anno"].get("confidence"),
-                                "coords": det_B["anno"]["coords"],
-                                "is_segment": det_B["anno"].get("is_segment", len(det_B["anno"]["coords"]) > 4)
-                            }
+                            "items": item_crops
                         })
 
-            # Calculate unified bounding box across ALL detections in component
-            all_boxes = []
-            for det in comp:
-                anno = det["anno"]
-                coords = anno["coords"]
-                is_seg = anno.get("is_segment", len(coords) > 4)
-                if is_seg:
-                    xs = coords[0::2]
-                    ys = coords[1::2]
-                    if len(xs) > 0 and len(ys) > 0:
-                        all_boxes.append((min(xs)*w, min(ys)*h, max(xs)*w, max(ys)*h))
-                else:
-                    if len(coords) >= 4:
-                        xc, yc, bw, bh = coords[0], coords[1], coords[2], coords[3]
-                        all_boxes.append(((xc - bw/2)*w, (yc - bh/2)*h, (xc + bw/2)*w, (yc + bh/2)*h))
-
-            if all_boxes:
-                min_x = min(b[0] for b in all_boxes)
-                min_y = min(b[1] for b in all_boxes)
-                max_x = max(b[2] for b in all_boxes)
-                max_y = max(b[3] for b in all_boxes)
-
-                pad_w = (max_x - min_x) * 0.15 + 10
-                pad_h = (max_y - min_y) * 0.15 + 10
-
-                cx1 = int(max(0, min_x - pad_w))
-                cy1 = int(max(0, min_y - pad_h))
-                cx2 = int(min(w, max_x + pad_w))
-                cy2 = int(min(h, max_y + pad_h))
-
-                cw = cx2 - cx1
-                ch = cy2 - cy1
-
-                if cw > 0 and ch > 0:
-                    item_crops = []
-                    det_labels = []
-
-                    target_h = 160
-                    aspect = cw / float(ch)
-                    target_w = max(100, int(target_h * aspect))
-
-                    for idx, det in enumerate(comp):
-                        c_id = det["anno"]["class_id"]
-                        color_hex = src_classes[c_id]["color"] if c_id < len(src_classes) else "#3b82f6"
-                        c_name = src_classes[c_id]["name"] if c_id < len(src_classes) else f"Class {c_id}"
-                        bgr = hex_to_bgr(color_hex)
-                        coords = det["anno"]["coords"]
-                        is_segment = det["anno"].get("is_segment", len(coords) > 4)
-
-                        det_labels.append(f"{det['pin_label']}: {c_name}")
-
-                        # A. Generate BBox Outline Crop (Individual Image)
-                        crop_bbox = img[cy1:cy2, cx1:cx2].copy()
-                        if is_segment:
-                            pts_px = np.array([[int(coords[i]*w), int(coords[i+1]*h)] for i in range(0, len(coords), 2)], dtype=np.int32)
-                            pts_offset = pts_px - [cx1, cy1]
-                            if len(pts_offset) >= 3:
-                                overlay = crop_bbox.copy()
-                                cv2.fillPoly(overlay, [pts_offset], bgr)
-                                cv2.addWeighted(overlay, 0.25, crop_bbox, 0.75, 0, crop_bbox)
-                                cv2.polylines(crop_bbox, [pts_offset], True, bgr, 2)
-                        else:
-                            overlay = crop_bbox.copy()
-                            cv2.rectangle(overlay, (0, 0), (cw, ch), bgr, -1)
-                            cv2.addWeighted(overlay, 0.25, crop_bbox, 0.75, 0, crop_bbox)
-                            cv2.rectangle(crop_bbox, (0, 0), (cw, ch), bgr, 2)
-
-                        # B. Generate Segment Mask Crop (Individual Image)
-                        mask = np.zeros((h, w), dtype=np.uint8)
-                        if is_segment:
-                            pts_px = np.array([[int(coords[i]*w), int(coords[i+1]*h)] for i in range(0, len(coords), 2)], dtype=np.int32)
-                            if len(pts_px) >= 3:
-                                cv2.fillPoly(mask, [pts_px], 255)
-                        else:
-                            rx1 = int((coords[0] - coords[2]/2)*w)
-                            ry1 = int((coords[1] - coords[3]/2)*h)
-                            rx2 = int((coords[0] + coords[2]/2)*w)
-                            ry2 = int((coords[1] + coords[3]/2)*h)
-                            cv2.rectangle(mask, (rx1, ry1), (rx2, ry2), 255, -1)
-
-                        masked_img = cv2.bitwise_and(img, img, mask=mask)
-                        crop_seg = masked_img[cy1:cy2, cx1:cx2].copy()
-
-                        crop_bbox_resized = cv2.resize(crop_bbox, (target_w, target_h), interpolation=cv2.INTER_AREA)
-                        crop_seg_resized = cv2.resize(crop_seg, (target_w, target_h), interpolation=cv2.INTER_AREA)
-
-                        _, buf_bbox = cv2.imencode(".jpg", crop_bbox_resized)
-                        b64_bbox = base64.b64encode(buf_bbox).decode("utf-8")
-
-                        _, buf_seg = cv2.imencode(".jpg", crop_seg_resized)
-                        b64_seg = base64.b64encode(buf_seg).decode("utf-8")
-
-                        item_crops.append({
-                            "index": idx + 1,
-                            "pin_name": det["pin_name"],
-                            "pin_label": det["pin_label"],
-                            "class_id": c_id,
-                            "class_name": c_name,
-                            "image": b64_seg,
-                            "bbox_crop": b64_bbox,
-                            "seg_crop": b64_seg,
-                            "coords": coords,
-                            "is_segment": is_segment
+                        preview_items.append({
+                            "label": f"Overlap Comparison ({' vs '.join(det_labels)})",
+                            "category": "overlap",
+                            "items": item_crops
                         })
+            else:
+                # Fully resolved by rules! Keep preferred ones, discard others
+                kept_indices = set(det["global_idx"] for det in comp)
+                for det_A, det_B, choice, iou_val in resolved_pairs:
+                    if choice == "keep_a":
+                        kept_indices.discard(det_B["global_idx"])
+                    else:
+                        kept_indices.discard(det_A["global_idx"])
 
-                    # Add structured conflict item list for AI decision node & preview
-                    conflict_pairs.append({
-                        "pair_id": f"conflict-{len(conflict_pairs)+1}",
-                        "action": "compare",
-                        "items": item_crops
-                    })
-
-                    preview_items.append({
-                        "label": f"Overlap Comparison ({' vs '.join(det_labels)})",
-                        "category": "overlap",
-                        "items": item_crops
-                    })
+                for g_idx in kept_indices:
+                    det = det_by_id[g_idx]
+                    if det["anno"] not in resolved_annotations:
+                        resolved_annotations.append(det["anno"])
+                    
+                    c_id = det["anno"]["class_id"]
+                    color = src_classes[c_id]["color"] if c_id < len(src_classes) else "#10b981"
+                    class_name = src_classes[c_id]["name"] if c_id < len(src_classes) else f"Class {c_id}"
+                    
+                    crop_bbox, crop_seg = get_detection_crops(det["anno"], color)
+                    if crop_bbox is not None and crop_seg is not None:
+                        row_img = np.hstack([crop_bbox, crop_seg])
+                        h_row, w_row = row_img.shape[:2]
+                        cv2.line(row_img, (w_row // 2, 0), (w_row // 2, h_row), (80, 80, 80), 2)
+                        
+                        _, res_buf = cv2.imencode(".jpg", row_img)
+                        res_b64 = base64.b64encode(res_buf).decode("utf-8")
+                        
+                        preview_items.append({
+                            "label": f"Resolved (Rule): Kept {det['pin_label']} ({class_name})",
+                            "image": res_b64,
+                            "category": "resolved"
+                        })
         else:
             # Non-overlapping detections automatically added to output
             for det in comp:
@@ -1236,23 +1844,32 @@ def parse_ai_choice(vlm_output: str, num_candidates: int) -> Optional[int]:
         if start != -1 and end != -1:
             json_str = cleaned[start:end+1]
             data = json.loads(json_str)
-            for key in ("choice", "selected", "choice_index", "selected_index", "index", "image_index"):
+            for key in (
+                "choice", "selected", "selected_image", "choice_index", 
+                "selected_index", "index", "image_index", "image", "select", 
+                "selection", "selected_item", "item", "item_index", "chosen", 
+                "chosen_image", "chosen_index", "result", "answer", "best_image",
+                "recommended_image", "preferred_image"
+            ):
                 val = data.get(key)
                 if val is not None:
                     try:
                         idx = int(val)
                         if 1 <= idx <= num_candidates:
                             return idx
-                    except ValueError:
+                    except (ValueError, TypeError):
                         pass
     except Exception:
         pass
         
     import re
     patterns = [
-        r"(?:choice|selected|index|image)\s*[:=]\s*(\d+)",
-        r"pilih(?: gambar)?\s*(\d+)",
-        r"image\s*(\d+)"
+        r'(?:choice|selected|selected_image|choice_index|selected_index|image_index|image|index|chosen)\s*["\']?\s*[:=]\s*(\d+)',
+        r'pilih(?:kan)?\s*(?:gambar)?\s*(\d+)',
+        r'gambar\s*(\d+)',
+        r'image\s*(\d+)',
+        r'option\s*(\d+)',
+        r'candidate\s*(\d+)'
     ]
     for pattern in patterns:
         match = re.search(pattern, cleaned, re.IGNORECASE)
@@ -1312,6 +1929,9 @@ def draw_resolved_annotations(img, annotations, src_classes):
 
 @app.post("/api/run-flow")
 def run_flow(payload: RunFlowRequest):
+    if _flow_session.is_running:
+        raise HTTPException(status_code=400, detail="Flow saat ini sedang berjalan. Silakan tunggu atau klik Stop Flow terlebih dahulu.")
+
     nodes = {n["id"]: n for n in payload.nodes}
     
     # Map connection targets: connections_to[(toNodeId, toPinName)] = (fromNodeId, fromPinName)
@@ -1367,19 +1987,37 @@ def run_flow(payload: RunFlowRequest):
         conn.commit()
         conn.close()
 
-    # Cache for evaluation
-    event_queue = queue.Queue()
+    # Cache for evaluation & session tracking
+    _flow_session.start()
+    event_queue = _flow_session
     eval_cache = {}
     previews = {}
     logs = {}
     cache_lock = threading.RLock()
+    evaluating_keys = set()
+    eval_cond = threading.Condition(cache_lock)
 
     def evaluate(node_id: str, pin_name: str):
+        if _flow_session.stopped:
+            raise FlowStoppedException("Flow dihentikan oleh pengguna.")
         cache_key = (node_id, pin_name)
         with cache_lock:
+            while cache_key in evaluating_keys:
+                eval_cond.wait()
             if cache_key in eval_cache:
                 return eval_cache[cache_key]
+            evaluating_keys.add(cache_key)
+        try:
+            if _flow_session.stopped:
+                raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+            return evaluate_inner(node_id, pin_name)
+        finally:
+            with cache_lock:
+                evaluating_keys.discard(cache_key)
+                eval_cond.notify_all()
 
+    def evaluate_inner(node_id: str, pin_name: str):
+        cache_key = (node_id, pin_name)
         node = nodes.get(node_id)
         if not node:
             raise HTTPException(status_code=400, detail=f"Node {node_id} not found in canvas")
@@ -1499,15 +2137,34 @@ def run_flow(payload: RunFlowRequest):
 
             try:
                 yolo = _get_yolo_model(model_file, model_path, yolo_device)
-                with redirect_stdout(f_stdout), redirect_stderr(f_stderr):
+                with torch.inference_mode(), redirect_stdout(f_stdout), redirect_stderr(f_stderr):
                     results = yolo.predict(src_image_path, imgsz=yolo_imgsz, conf=yolo_conf, device=yolo_device, verbose=True)
                 verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue()
             except Exception as e:
-                verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(e)}"
-                event_queue.put({"type": "end", "node_id": node_id})
-                raise HTTPException(status_code=500, detail=f"YOLO inference error: {str(e)}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                err_str = str(e)
+                # If cached model was corrupted by thread race condition on first load, evict and retry once
+                if "Conv" in err_str or "attribute" in err_str or "InterpolationMode" in err_str or "CUDA out of memory" in err_str:
+                    with _yolo_model_lock:
+                        _yolo_models.pop((model_file, yolo_device), None)
+                    try:
+                        yolo = _get_yolo_model(model_file, model_path, yolo_device)
+                        with torch.inference_mode(), redirect_stdout(f_stdout), redirect_stderr(f_stderr):
+                            results = yolo.predict(src_image_path, imgsz=yolo_imgsz, conf=yolo_conf, device=yolo_device, verbose=True)
+                        verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue()
+                    except Exception as retry_e:
+                        verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(retry_e)}"
+                        event_queue.put({"type": "end", "node_id": node_id})
+                        raise HTTPException(status_code=500, detail=f"YOLO inference error: {str(retry_e)}")
+                else:
+                    verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(e)}"
+                    event_queue.put({"type": "end", "node_id": node_id})
+                    raise HTTPException(status_code=500, detail=f"YOLO inference error: {str(e)}")
             finally:
                 yolo_logger.removeHandler(ch)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
             # Process YOLO outputs
             yolo_annotations = []
@@ -1755,8 +2412,8 @@ def run_flow(payload: RunFlowRequest):
 
             try:
                 predictor = _get_sam3_predictor(model_file, model_path, sam3_device, sam3_conf)
-                predictor.set_image(src_image_path)
-                with redirect_stdout(f_stdout), redirect_stderr(f_stderr):
+                with torch.inference_mode(), redirect_stdout(f_stdout), redirect_stderr(f_stderr):
+                    predictor.set_image(src_image_path)
                     predict_kwargs = {}
                     if prompts:
                         predict_kwargs["text"] = prompts
@@ -1768,11 +2425,38 @@ def run_flow(payload: RunFlowRequest):
                     results = predictor(**predict_kwargs)
                 verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue()
             except Exception as e:
-                verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(e)}"
-                event_queue.put({"type": "end", "node_id": node_id})
-                raise HTTPException(status_code=500, detail=f"SAM3 inference error: {str(e)}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                err_str = str(e)
+                if "CUDA out of memory" in err_str or "out of memory" in err_str:
+                    with _sam3_model_lock:
+                        _sam3_predictors.pop((model_file, sam3_device), None)
+                    try:
+                        predictor = _get_sam3_predictor(model_file, model_path, sam3_device, sam3_conf)
+                        with torch.inference_mode(), redirect_stdout(f_stdout), redirect_stderr(f_stderr):
+                            predictor.set_image(src_image_path)
+                            predict_kwargs = {}
+                            if prompts:
+                                predict_kwargs["text"] = prompts
+                            if has_points:
+                                if "points" in point_data and "labels" in point_data:
+                                    predict_kwargs["points"] = point_data["points"]
+                                    predict_kwargs["labels"] = point_data["labels"]
+                            
+                            results = predictor(**predict_kwargs)
+                        verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue()
+                    except Exception as retry_e:
+                        verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(retry_e)}"
+                        event_queue.put({"type": "end", "node_id": node_id})
+                        raise HTTPException(status_code=500, detail=f"SAM3 inference error: {str(retry_e)}")
+                else:
+                    verbose_log = log_capture_string.getvalue() + f_stdout.getvalue() + f_stderr.getvalue() + f"\nError: {str(e)}"
+                    event_queue.put({"type": "end", "node_id": node_id})
+                    raise HTTPException(status_code=500, detail=f"SAM3 inference error: {str(e)}")
             finally:
                 yolo_logger.removeHandler(ch)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
             # Process SAM3 outputs
             sam3_annotations = []
@@ -2014,16 +2698,40 @@ def run_flow(payload: RunFlowRequest):
             conn.close()
             
             endpoints = json.loads(endpoints_row[0]) if endpoints_row else []
-            model_name = node["properties"].get("model", "").strip()
-            if not model_name:
-                model_name = "gemini-1.5-flash"
+            models_list = json.loads(models_row[0]) if models_row else []
+            model_name = node.get("properties", {}).get("model", "").strip()
+            if not model_name and models_list:
+                model_name = models_list[0].strip()
                 
             messages = worker_payload.get("history", [])
             
+            def on_vlm_chunk(chunk_text):
+                if _paused_queues.get(worker_input_src[0], False):
+                    raise QueuePausedException()
+                chunk_history = list(messages)
+                chunk_history.append({"role": "assistant", "content": chunk_text})
+                event_queue.put({
+                    "type": "chat_history_update",
+                    "node_id": node_id,
+                    "chat_history": chunk_history
+                })
+
+            def on_vlm_log(log_data):
+                event_queue.put({
+                    "type": "llm_log",
+                    "node_id": node_id,
+                    **log_data
+                })
+
             try:
-                response_text = call_vlm_api(endpoints, model_name, messages)
+                response_text = call_vlm_api(endpoints, model_name, messages, on_chunk=on_vlm_chunk, on_log=on_vlm_log)
             except Exception as ex:
+                if isinstance(ex, (QueuePausedException, FlowStoppedException)) or _flow_session.stopped:
+                    raise FlowStoppedException("Flow dihentikan oleh pengguna.")
                 response_text = f"Error calling VLM API: {str(ex)}"
+                
+            if _flow_session.stopped:
+                raise FlowStoppedException("Flow dihentikan oleh pengguna.")
                 
             with cache_lock:
                 eval_cache[(node_id, "worker_output")] = response_text
@@ -2153,13 +2861,33 @@ def run_flow(payload: RunFlowRequest):
             max_retries = node["properties"].get("max_retries", 3)
             
             K = len(conflict_pairs)
-            for k, cp in enumerate(conflict_pairs):
+            event_queue.put({
+                "type": "node_state_update",
+                "node_id": node_id,
+                "properties": {
+                    "is_processing": True,
+                    "progress_pct": 0 if K > 0 else 100,
+                    "processed_count": 0,
+                    "total_count": K
+                }
+            })
+
+            k = 0
+            while k < K:
+                if _flow_session.stopped:
+                    raise FlowStoppedException("Flow dihentikan oleh pengguna.")
+                cp = conflict_pairs[k]
                 while _paused_queues.get(node_id, False):
+                    if _flow_session.stopped:
+                        raise FlowStoppedException("Flow dihentikan oleh pengguna.")
                     event_queue.put({
                         "type": "node_state_update",
                         "node_id": node_id,
                         "properties": {
                             "paused": True,
+                            "progress_pct": int((k / K) * 100) if K > 0 else 0,
+                            "processed_count": k,
+                            "total_count": K,
                             "last_logs": f'<div style="color:#f59e0b; font-weight:bold;">[PAUSED] Queue paused at conflict {k+1}/{K}. click Resume to continue.</div>'
                         }
                     })
@@ -2205,42 +2933,119 @@ def run_flow(payload: RunFlowRequest):
                     }
                 ]
                 
+                # 1. Send immediate "..." update to chat history
+                initial_history = list(messages)
+                initial_history.append({"role": "assistant", "content": "..."})
+                event_queue.put({
+                    "type": "chat_history_update",
+                    "node_id": w_nid,
+                    "chat_history": initial_history
+                })
+                
                 choice = None
-                for attempt in range(max_retries):
-                    progress_pct = int((k / K) * 100) if K > 0 else 100
-                    status_log = f'<div style="color:#38bdf8;">Resolving conflict {k+1}/{K} ({progress_pct}%) - Attempt {attempt+1}/{max_retries}...</div>'
+                try:
+                    for attempt in range(max_retries):
+                        if _paused_queues.get(node_id, False):
+                            raise QueuePausedException()
+                            
+                        progress_pct = int((k / K) * 100) if K > 0 else 100
+                        status_log = f'<div style="color:#38bdf8;">Resolving conflict {k+1}/{K} ({progress_pct}%) - Attempt {attempt+1}/{max_retries}...</div>'
+                        
+                        event_queue.put({
+                            "type": "node_state_update",
+                            "node_id": node_id,
+                            "properties": {
+                                "is_processing": True,
+                                "progress_pct": progress_pct,
+                                "processed_count": k,
+                                "total_count": K,
+                                "last_logs": status_log
+                            }
+                        })
+                        event_queue.put({
+                            "type": "node_state_update",
+                            "node_id": w_nid,
+                            "properties": {
+                                "is_processing": True
+                            }
+                        })
+                        
+                        payload_key = (node_id, f"worker_input_{w_idx}")
+                        with cache_lock:
+                            eval_cache[payload_key] = {
+                                "conflict_pair": cp,
+                                "global_rules": global_rules,
+                                "history": list(messages)
+                            }
+                            if (w_nid, "worker_output") in eval_cache:
+                                del eval_cache[(w_nid, "worker_output")]
+                                
+                        try:
+                            vlm_output = evaluate(w_nid, "worker_output")
+                        except Exception as ex:
+                            if isinstance(ex, QueuePausedException):
+                                raise ex
+                            vlm_output = f"Error during execution: {str(ex)}"
+                            
+                        event_queue.put({
+                            "type": "node_state_update",
+                            "node_id": w_nid,
+                            "properties": {
+                                "is_processing": False
+                            }
+                        })
+                        
+                        messages.append({"role": "assistant", "content": vlm_output})
+                        
+                        parsed_choice = parse_ai_choice(vlm_output, len(cp["items"]))
+                        if parsed_choice is not None:
+                            choice = parsed_choice
+                            event_queue.put({
+                                "type": "chat_history_update",
+                                "node_id": w_nid,
+                                "chat_history": list(messages)
+                            })
+                            break
+                        else:
+                            err_msg = f"Failed to parse selection. Output must be a valid JSON containing a 'choice' key indicating an integer index from 1 to {len(cp['items'])}."
+                            messages.append({"role": "error", "content": err_msg})
+                            event_queue.put({
+                                "type": "chat_history_update",
+                                "node_id": w_nid,
+                                "chat_history": list(messages)
+                            })
+                            
+                    if choice is not None:
+                        selected_item = cp["items"][choice - 1]
+                        resolved_annotations.append({
+                            "class_id": selected_item["class_id"],
+                            "coords": selected_item["coords"],
+                            "is_segment": selected_item["is_segment"],
+                            "confidence": selected_item.get("confidence", 1.0)
+                        })
+                    else:
+                        for item in cp["items"]:
+                            failed_annotations.append({
+                                "class_id": item["class_id"],
+                                "coords": item["coords"],
+                                "is_segment": item["is_segment"],
+                                "confidence": item.get("confidence", 1.0)
+                            })
                     
+                    # Update progress after completing item k
+                    k_done_pct = int(((k + 1) / K) * 100) if K > 0 else 100
                     event_queue.put({
                         "type": "node_state_update",
                         "node_id": node_id,
                         "properties": {
                             "is_processing": True,
-                            "last_logs": status_log
+                            "progress_pct": k_done_pct,
+                            "processed_count": k + 1,
+                            "total_count": K
                         }
                     })
-                    event_queue.put({
-                        "type": "node_state_update",
-                        "node_id": w_nid,
-                        "properties": {
-                            "is_processing": True
-                        }
-                    })
-                    
-                    payload_key = (node_id, f"worker_input_{w_idx}")
-                    with cache_lock:
-                        eval_cache[payload_key] = {
-                            "conflict_pair": cp,
-                            "global_rules": global_rules,
-                            "history": list(messages)
-                        }
-                        if (w_nid, "worker_output") in eval_cache:
-                            del eval_cache[(w_nid, "worker_output")]
-                            
-                    try:
-                        vlm_output = evaluate(w_nid, "worker_output")
-                    except Exception as ex:
-                        vlm_output = f"Error during execution: {str(ex)}"
-                        
+                    k += 1
+                except QueuePausedException:
                     event_queue.put({
                         "type": "node_state_update",
                         "node_id": w_nid,
@@ -2248,43 +3053,7 @@ def run_flow(payload: RunFlowRequest):
                             "is_processing": False
                         }
                     })
-                    
-                    messages.append({"role": "assistant", "content": vlm_output})
-                    
-                    parsed_choice = parse_ai_choice(vlm_output, len(cp["items"]))
-                    if parsed_choice is not None:
-                        choice = parsed_choice
-                        event_queue.put({
-                            "type": "chat_history_update",
-                            "node_id": w_nid,
-                            "chat_history": list(messages)
-                        })
-                        break
-                    else:
-                        err_msg = f"Failed to parse selection. Output must be a valid JSON containing a 'choice' key indicating an integer index from 1 to {len(cp['items'])}."
-                        messages.append({"role": "error", "content": err_msg})
-                        event_queue.put({
-                            "type": "chat_history_update",
-                            "node_id": w_nid,
-                            "chat_history": list(messages)
-                        })
-                        
-                if choice is not None:
-                    selected_item = cp["items"][choice - 1]
-                    resolved_annotations.append({
-                        "class_id": selected_item["class_id"],
-                        "coords": selected_item["coords"],
-                        "is_segment": selected_item["is_segment"],
-                        "confidence": selected_item.get("confidence", 1.0)
-                    })
-                else:
-                    for item in cp["items"]:
-                        failed_annotations.append({
-                            "class_id": item["class_id"],
-                            "coords": item["coords"],
-                            "is_segment": item["is_segment"],
-                            "confidence": item.get("confidence", 1.0)
-                        })
+                    pass
                         
             final_resolved = resolved_annotations
             
@@ -2310,6 +3079,9 @@ def run_flow(payload: RunFlowRequest):
                 "node_id": node_id,
                 "properties": {
                     "is_processing": False,
+                    "progress_pct": 100,
+                    "processed_count": K,
+                    "total_count": K,
                     "paused": False,
                     "last_logs": log_html,
                     "last_preview": preview_b64
@@ -2463,7 +3235,7 @@ def run_flow(payload: RunFlowRequest):
 
     def run_all():
         try:
-            preview_nodes = [n for n in payload.nodes if n["type"] in ("preview", "overlap_comparator", "save_annotation")]
+            preview_nodes = [n for n in payload.nodes if n["type"] in ("preview", "overlap_comparator", "save_annotation", "ai_queueing")]
             if payload.run_only_nodes is not None:
                 preview_nodes = [n for n in preview_nodes if n["id"] in payload.run_only_nodes]
             
@@ -2646,6 +3418,13 @@ def run_flow(payload: RunFlowRequest):
                         except Exception as ex:
                             event_queue.put({"type": "end", "node_id": p_node_id})
                             event_queue.put({"type": "error", "node_id": p_node_id, "message": f"Save Annotation node error: {str(ex)}"})
+                    elif n["type"] == "ai_queueing":
+                        event_queue.put({"type": "start", "node_id": p_node_id})
+                        try:
+                            evaluate(p_node_id, "annotation")
+                        except Exception as ex:
+                            event_queue.put({"type": "end", "node_id": p_node_id})
+                            event_queue.put({"type": "error", "node_id": p_node_id, "message": f"AI Queueing node error: {str(ex)}"})
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(preview_nodes)) as executor:
                     executor.map(process_preview, preview_nodes)
@@ -2679,24 +3458,37 @@ def run_flow(payload: RunFlowRequest):
                 "current_index": current_index,
                 "total_images": total_images
             })
+        except FlowStoppedException:
+            _flow_session.stop()
         except Exception as e:
             # Mark all currently-processing nodes as ended and errored
             for n_id in nodes.keys():
-                event_queue.put({"type": "end", "node_id": n_id})
-            event_queue.put({"type": "error", "message": str(e)})
+                _flow_session.emit({"type": "end", "node_id": n_id})
+            _flow_session.emit({"type": "error", "message": str(e)})
+        finally:
+            _flow_session.is_running = False
 
     # Start target in a background thread
-    t = threading.Thread(target=run_all)
+    t = threading.Thread(target=run_all, daemon=True)
+    _flow_session.thread = t
     t.start()
 
     def stream_generator():
-        # Keep yielding events until the thread completes and the queue is empty
-        while t.is_alive() or not event_queue.empty():
-            try:
-                ev = event_queue.get(timeout=0.1)
+        q, history = _flow_session.subscribe()
+        try:
+            for ev in history:
                 yield json.dumps(ev) + "\n"
-            except queue.Empty:
-                continue
+            while _flow_session.is_running or not q.empty():
+                try:
+                    ev = q.get(timeout=0.15)
+                    yield json.dumps(ev) + "\n"
+                    if ev.get("type") in ("done", "error", "stopped"):
+                        break
+                except queue.Empty:
+                    if not _flow_session.is_running and q.empty():
+                        break
+        finally:
+            _flow_session.unsubscribe(q)
 
     return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
 
