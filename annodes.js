@@ -235,6 +235,28 @@
     }
   }
 
+  async function duplicateTab(tabId, oldName) {
+    try {
+      showToast(`Menduplikasi flow '${oldName}'...`, 'info');
+      const r = await fetch('/api/tabs/duplicate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: tabId })
+      });
+      if (r.ok) {
+        const res = await r.json();
+        await loadTabs();
+        await selectTab(res.id);
+        showToast(`Flow '${res.name || oldName + ' (Copy)'}' berhasil diduplikasi!`, 'success');
+      } else {
+        const err = await r.json().catch(() => ({}));
+        showToast(`Gagal menduplikasi flow: ${err.detail || 'Error'}`, 'error');
+      }
+    } catch (err) {
+      showToast('Gagal menduplikasi flow: ' + err.message, 'error');
+    }
+  }
+
   function showTabDropdown(e, tab) {
     closeTabDropdown();
 
@@ -250,6 +272,15 @@
       renameTab(tab.id, tab.name);
     };
 
+    const duplicateBtn = document.createElement('button');
+    duplicateBtn.className = 'tab-dropdown-item';
+    duplicateBtn.textContent = 'Duplicate';
+    duplicateBtn.onclick = (event) => {
+      event.stopPropagation();
+      closeTabDropdown();
+      duplicateTab(tab.id, tab.name);
+    };
+
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'tab-dropdown-item delete';
     deleteBtn.textContent = 'Delete';
@@ -260,6 +291,7 @@
     };
 
     dropdown.appendChild(renameBtn);
+    dropdown.appendChild(duplicateBtn);
     dropdown.appendChild(deleteBtn);
 
     const rect = e.target.getBoundingClientRect();
@@ -487,6 +519,15 @@
   }
 
   function deleteNode(id) {
+    const targetNode = _nodes.find(n => n.id === id);
+    if (targetNode && targetNode.type === 'rtsp_input') {
+      fetch('/api/rtsp/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: id })
+      }).catch(() => {});
+    }
+
     // Remove connections associated with this node
     _connections = _connections.filter(c => c.fromNodeId !== id && c.toNodeId !== id);
     
@@ -896,7 +937,7 @@
 
     const targets = Array.from(downstream).filter(id => {
       const node = _nodes.find(n => n.id === id);
-      return node && (node.type === 'preview' || node.type === 'overlap_comparator' || node.type === 'pointer' || node.type === 'sam3' || node.type === 'yolo_detector' || node.type === 'save_annotation');
+      return node && ['preview', 'fast_preview', 'tracker', 'kalman_tracker', 'overlap_comparator', 'pointer', 'sam3', 'yolo_detector', 'save_annotation', 'save_video'].includes(node.type);
     });
 
     if (targets.length === 0) {
@@ -904,6 +945,15 @@
       return;
     }
 
+    if (['tracker', 'kalman_tracker', 'save_video'].includes(_nodes.find(node => node.id === inputId)?.type)) {
+      const upstream = new Set([inputId]);
+      for (const id of upstream) {
+        for (const connection of _connections) {
+          if (connection.toNodeId === id) upstream.add(connection.fromNodeId);
+        }
+      }
+      for (const id of upstream) downstream.add(id);
+    }
     window.runFlow(Array.from(downstream));
   }
 
@@ -933,14 +983,15 @@
 
     const title = document.createElement('div');
     title.className = 'node-header-title';
-    title.textContent = node.type.toUpperCase().replace('_', ' ');
+    const titles = { tracker: 'ByteTrack Tracker', kalman_tracker: 'Kalman Tracker', save_video: 'Save to Video' };
+    title.textContent = titles[node.type] || node.type.toUpperCase().replace('_', ' ');
 
-    if (node.type === 'ai_queueing') {
+    if (node.type === 'folder' || node.type === 'ai_queueing') {
       const pct = typeof node.properties.progress_pct === 'number' 
         ? Math.min(100, Math.max(0, node.properties.progress_pct)) 
         : (node.properties.last_logs && (node.properties.last_logs.includes('finished') || node.properties.last_logs.includes('Queue finished')) ? 100 : 0);
       const headerBadge = document.createElement('span');
-      headerBadge.className = 'ai-queue-header-pct';
+      headerBadge.className = node.type === 'folder' ? 'folder-header-pct' : 'ai-queue-header-pct';
       headerBadge.style.cssText = 'margin-left:6px; padding:1px 6px; border-radius:10px; font-size:0.68rem; font-weight:700; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);';
       headerBadge.textContent = `${Math.round(pct)}%`;
       title.appendChild(headerBadge);
@@ -949,7 +1000,7 @@
     const rightControls = document.createElement('div');
     rightControls.style.cssText = 'display:flex; align-items:center; gap:6px;';
 
-    if (node.type === 'single_image' || node.type === 'folder' || node.type === 'pointer' || node.type === 'save_annotation' || node.type === 'preview' || node.type === 'overlap_comparator') {
+    if (['single_image', 'folder', 'rtsp_input', 'video_input', 'pointer', 'save_annotation', 'save_video', 'preview', 'fast_preview', 'tracker', 'kalman_tracker', 'overlap_comparator'].includes(node.type)) {
       const runBtn = document.createElement('button');
       runBtn.textContent = '▶ Run';
       runBtn.title = 'Jalankan flow dari input ini';
@@ -997,12 +1048,35 @@
     // Configure Pins, Inputs, Outputs based on Type
     const renderer = window.NodeRenderers[node.type];
     if (renderer) {
-      renderer(node, body, el);
+      renderer(node, body, el, rightControls);
     } else {
       console.warn('No renderer registered for node type:', node.type);
     }
 
-    el.append(header, body);
+    // Apply saved custom node size if resized previously
+    if (node.properties.node_width) {
+      el.style.width = node.properties.node_width + 'px';
+    }
+    if (node.properties.node_height) {
+      el.style.height = node.properties.node_height + 'px';
+    }
+
+    // Universal resize handle (works for all nodes in nodes/)
+    const resizeHandle = document.createElement('div');
+    resizeHandle.className = 'node-resize-handle';
+    resizeHandle.title = 'Drag to resize node (double-click to reset)';
+    resizeHandle.onmousedown = (e) => startResizeNode(e, node.id);
+    resizeHandle.ondblclick = (e) => {
+      e.stopPropagation();
+      delete node.properties.node_width;
+      delete node.properties.node_height;
+      el.style.width = '';
+      el.style.height = '';
+      renderConnections();
+      saveCanvas();
+    };
+
+    el.append(header, body, resizeHandle);
     nodesContainer.appendChild(el);
   }
 
@@ -1099,8 +1173,9 @@
     });
   }
 
-  // --- Node Dragging Handler ---
+  // --- Node Dragging & Resizing Handlers ---
   let _dragNodeState = null;
+  let _resizeNodeState = null;
   function startDragNode(e, nodeId) {
     if (e.target.tagName === 'BUTTON' || e.target.closest('button')) return;
     e.preventDefault();
@@ -1115,6 +1190,25 @@
       startY: e.clientY,
       nodeX: node.x,
       nodeY: node.y
+    };
+  }
+
+  function startResizeNode(e, nodeId) {
+    e.preventDefault();
+    e.stopPropagation();
+    const node = _nodes.find(n => n.id === nodeId);
+    const el = document.getElementById(nodeId);
+    if (!node || !el) return;
+
+    selectNode(nodeId);
+
+    _resizeNodeState = {
+      nodeId,
+      el,
+      startX: e.clientX,
+      startY: e.clientY,
+      startW: el.offsetWidth,
+      startH: el.offsetHeight
     };
   }
 
@@ -1225,6 +1319,17 @@
       }
     }
 
+    // Handling Node Resizing
+    if (_resizeNodeState) {
+      const dx = (e.clientX - _resizeNodeState.startX) / _zoom;
+      const dy = (e.clientY - _resizeNodeState.startY) / _zoom;
+      const newW = Math.max(260, Math.round(_resizeNodeState.startW + dx));
+      const newH = Math.max(120, Math.round(_resizeNodeState.startH + dy));
+      _resizeNodeState.el.style.width = newW + 'px';
+      _resizeNodeState.el.style.height = newH + 'px';
+      renderConnections();
+    }
+
     // Handling Connection Dragging
     if (_draftConn) {
       _draftConn.mouseX = (e.clientX - contentRect.left) / _zoom;
@@ -1245,6 +1350,18 @@
     // End Node Dragging
     if (_dragNodeState) {
       _dragNodeState = null;
+      saveCanvas();
+    }
+
+    // End Node Resizing
+    if (_resizeNodeState) {
+      const node = _nodes.find(n => n.id === _resizeNodeState.nodeId);
+      if (node && _resizeNodeState.el) {
+        node.properties.node_width = _resizeNodeState.el.offsetWidth;
+        node.properties.node_height = _resizeNodeState.el.offsetHeight;
+      }
+      _resizeNodeState = null;
+      renderConnections();
       saveCanvas();
     }
 
@@ -1366,6 +1483,20 @@
       win = document.createElement('div');
       win.id = 'flow-log-window';
       win.className = 'floating-log-window';
+      
+      const savedWidth = localStorage.getItem('flow_log_width');
+      const savedHeight = localStorage.getItem('flow_log_height');
+      const savedTop = localStorage.getItem('flow_log_top');
+      const savedLeft = localStorage.getItem('flow_log_left');
+
+      if (savedWidth) win.style.width = savedWidth + 'px';
+      if (savedHeight) win.style.height = savedHeight + 'px';
+      if (savedTop && savedLeft) {
+        win.style.top = savedTop + 'px';
+        win.style.left = savedLeft + 'px';
+        win.style.right = 'auto';
+      }
+
       win.innerHTML = `
         <div class="floating-log-header" id="flow-log-header">
           <div class="floating-log-title">
@@ -1393,6 +1524,12 @@
         </div>
       `;
       document.body.appendChild(win);
+
+      // Save dimensions on resize
+      win.onmouseup = () => {
+        if (win.clientWidth) localStorage.setItem('flow_log_width', win.clientWidth);
+        if (win.clientHeight) localStorage.setItem('flow_log_height', win.clientHeight);
+      };
 
       // Draggable window header
       const header = win.querySelector('#flow-log-header');
@@ -1423,6 +1560,9 @@
         isDragging = false;
         document.removeEventListener('mousemove', onMouseMove);
         document.removeEventListener('mouseup', onMouseUp);
+        const rect = win.getBoundingClientRect();
+        localStorage.setItem('flow_log_top', rect.top);
+        localStorage.setItem('flow_log_left', rect.left);
       }
 
       // Close & Clear Buttons
@@ -1488,12 +1628,30 @@
         nodeEl.classList.remove('processing-glow');
       }
       const n = _nodes.find(node => node.id === ev.node_id);
-      if (n && n.type !== 'folder' && n.type !== 'single_image' && n.type !== 'ai_decision') {
+      if (n && !['folder', 'single_image', 'rtsp_input', 'video_input', 'ai_decision'].includes(n.type)) {
         _flowLogState.completedNodes++;
         const pct = Math.min(99, Math.round((_flowLogState.completedNodes / Math.max(1, _flowLogState.totalNodes)) * 100));
         updateFlowProgress(pct, `Finished node ${ev.node_id}`);
       }
 
+    } else if (ev.type === 'video_export') {
+      window.App.updateVideoExport?.(ev);
+    } else if (ev.type === 'tracker_tick') {
+      window.App.updateTrackerPreview?.(ev);
+    } else if (ev.type === 'fast_preview_tick') {
+      const nodeId = ev.node_id;
+      const statusEl = document.getElementById(`fast-preview-status-${nodeId}`);
+      if (statusEl) {
+        statusEl.style.color = '#34d399';
+        statusEl.textContent = `● Live • ${ev.fps} fps • ${ev.det_count} obj • ${ev.render_ms} ms`;
+      }
+      const fpImg = document.getElementById(`fast-preview-img-${nodeId}`);
+      const fpPlaceholder = document.querySelector(`#preview-container-${nodeId} .preview-placeholder`);
+      if (fpImg && !fpImg.getAttribute('src')) {
+        fpImg.src = `/api/fast-preview/mjpeg/${encodeURIComponent(nodeId)}?t=${Date.now()}`;
+        fpImg.style.display = 'block';
+        if (fpPlaceholder) fpPlaceholder.style.display = 'none';
+      }
     } else if (ev.type === 'preview') {
       const nodeId = ev.node_id;
       const node = _nodes.find(n => n.id === nodeId);
@@ -1554,7 +1712,17 @@
       const node = _nodes.find(n => n.id === nodeId);
       if (node) {
         Object.assign(node.properties, ev.properties);
-        refreshNodeDOM(node);
+        if (node.type === 'folder' && typeof window.App.updateFolderNodeProgress === 'function') {
+          window.App.updateFolderNodeProgress(
+            node.id, 
+            ev.properties.progress_pct || 0, 
+            ev.properties.processed_count || 0, 
+            ev.properties.total_count || 0, 
+            ev.properties.current_filename || ''
+          );
+        } else {
+          refreshNodeDOM(node);
+        }
       }
     } else if (ev.type === 'llm_log') {
       showFlowLogWindow();
@@ -1623,11 +1791,23 @@
       });
       saveCanvas();
     } else if (ev.type === 'done') {
-      setFlowButtonState(false);
-      const statusText = ev.is_folder_mode ? `Folder Image ${ev.current_index + 1}/${ev.total_images}: ${ev.filename}` : `Completed: ${ev.filename || 'Flow Done'}`;
+      let statusText = `Completed: ${ev.filename || 'Flow Done'}`;
+      if (ev.is_folder_mode) statusText = `Folder Image ${ev.current_index + 1}/${ev.total_images}: ${ev.filename}`;
+      if (ev.video_frames) {
+        statusText = `Video selesai · ${ev.video_frames} frame diproses · ${ev.video_skipped_frames || 0} dilewati · ${ev.filename}`;
+      }
       updateFlowProgress(100, statusText);
       appendFlowLogLine(`[DONE] ${statusText}`, 'success');
-      showToast(`Berhasil memproses: ${ev.filename || ''}`, 'success');
+      
+      if (ev.is_folder_mode) {
+        _nodes.forEach(n => {
+          if (n.type === 'folder' && typeof window.App.updateFolderNodeProgress === 'function') {
+            const pct = ev.total_images > 0 ? ((ev.current_index + 1) / ev.total_images) * 100 : 0;
+            window.App.updateFolderNodeProgress(n.id, pct, ev.current_index + 1, ev.total_images, ev.filename);
+          }
+        });
+      }
+
       saveCanvas();
     } else if (ev.type === 'error') {
       setFlowButtonState(false);
@@ -1652,6 +1832,7 @@
 
   // --- Flow Execution Control (Run / Stop & Reconnect) ---
   let _isFlowRunning = false;
+  let _flowAbortController = null;
 
   function setFlowButtonState(isRunning) {
     _isFlowRunning = !!isRunning;
@@ -1688,12 +1869,22 @@
   window.stopFlow = async function () {
     const text = document.getElementById('flow-run-text');
     if (text) text.textContent = 'Stopping...';
+    _isFlowRunning = false;
     showToast('Menghentikan proses flow...', 'info');
     appendFlowLogLine('[STOPPING] Mengirim sinyal stop ke server...', 'info');
     try {
-      await fetch('/api/stop-flow', { method: 'POST' });
+      const stopCtrl = new AbortController();
+      const tId = setTimeout(() => stopCtrl.abort(), 3000);
+      await fetch('/api/stop-flow', { method: 'POST', signal: stopCtrl.signal });
+      clearTimeout(tId);
     } catch (err) {
       console.warn('Failed to call stop-flow:', err);
+    }
+    if (_flowAbortController) {
+      const ctrlToAbort = _flowAbortController;
+      setTimeout(() => {
+        try { ctrlToAbort.abort(); } catch (e) {}
+      }, 250);
     }
     setFlowButtonState(false);
     document.querySelectorAll('.node').forEach(el => {
@@ -1772,151 +1963,204 @@
   window.runFlow = async function (runOnlyNodes = null) {
     setFlowButtonState(true);
     showFlowLogWindow();
-    _flowLogState.completedNodes = 0;
-    const targetNodesForProgress = runOnlyNodes ? _nodes.filter(n => runOnlyNodes.includes(n.id)) : _nodes;
-    const progressNodes = targetNodesForProgress.filter(n => n.type !== 'folder' && n.type !== 'single_image' && n.type !== 'ai_decision');
-    _flowLogState.totalNodes = progressNodes.length;
-    updateFlowProgress(5, 'Initializing flow execution...');
     appendFlowLogLine('=== RUN FLOW STARTED ===', 'info');
     showToast('Menjalankan flow auto-annotation...', 'info');
     
     // Auto save layout before execution
     await saveCanvas();
 
-    // Clear old previews, logs, and error states of target nodes before running
-    const targetNodes = runOnlyNodes ? _nodes.filter(n => runOnlyNodes.includes(n.id)) : _nodes;
-    targetNodes.forEach(n => {
-      n.properties.last_preview = null;
-      n.properties.last_logs = null;
-      // Clear error state for fresh run
-      delete n.properties._has_error;
-      delete n.properties._error_message;
-      const nodeEl = document.getElementById(n.id);
-      if (nodeEl) nodeEl.classList.remove('error-state');
+    let loopActive = true;
+    let iterationCount = 0;
 
-      const previewImg = document.getElementById(`preview-img-${n.id}`);
-      const previewPlaceholder = document.querySelector(`#preview-container-${n.id} .preview-placeholder`);
-      
-      if (previewImg) {
-        // Node has an <img> element (yolo_detector, sam3, pointer)
-        previewImg.src = '';
-        previewImg.style.display = 'none';
-        if (previewPlaceholder) {
-          previewPlaceholder.style.display = 'block';
-          previewPlaceholder.textContent = 'Memproses...';
+    while (loopActive && _isFlowRunning) {
+      iterationCount++;
+      _flowLogState.completedNodes = 0;
+      const targetNodesForProgress = runOnlyNodes ? _nodes.filter(n => runOnlyNodes.includes(n.id)) : _nodes;
+      const progressNodes = targetNodesForProgress.filter(n => !['folder', 'single_image', 'rtsp_input', 'video_input', 'ai_decision'].includes(n.type));
+      _flowLogState.totalNodes = progressNodes.length;
+      updateFlowProgress(5, 'Initializing flow execution...');
+
+      // Clear old previews, logs, and error states of target nodes before running this step
+      const targetNodes = runOnlyNodes ? _nodes.filter(n => runOnlyNodes.includes(n.id)) : _nodes;
+      targetNodes.forEach(n => {
+        if (n.type !== 'folder' && n.type !== 'rtsp_input' && n.type !== 'fast_preview' && n.type !== 'tracker') {
+          n.properties.last_preview = null;
+          n.properties.last_logs = null;
         }
-      } else {
-        // Multi-card container nodes (preview, overlap_comparator, ai_decision, ai_queueing)
-        const previewContainer = document.getElementById(`preview-container-${n.id}`);
-        if (previewContainer) {
-          previewContainer.innerHTML = '<span class="preview-placeholder">Memproses...</span>';
+        delete n.properties._has_error;
+        delete n.properties._error_message;
+        const nodeEl = document.getElementById(n.id);
+        if (nodeEl) nodeEl.classList.remove('error-state');
+
+        if (n.type === 'tracker' || n.type === 'kalman_tracker') return;
+
+        if (n.type === 'fast_preview') {
+          const fpImg = document.getElementById(`fast-preview-img-${n.id}`);
+          const fpPlaceholder = document.querySelector(`#preview-container-${n.id} .preview-placeholder`);
+          if (fpImg) {
+            fpImg.src = `/api/fast-preview/mjpeg/${encodeURIComponent(n.id)}?t=${Date.now()}`;
+            fpImg.style.display = 'block';
+            if (fpPlaceholder) fpPlaceholder.style.display = 'none';
+          }
+          const fpStatus = document.getElementById(`fast-preview-status-${n.id}`);
+          if (fpStatus) {
+            fpStatus.style.color = '#fbbf24';
+            fpStatus.textContent = 'Streaming...';
+          }
+          return;
         }
+
+        const previewImg = document.getElementById(`preview-img-${n.id}`);
+        const previewPlaceholder = document.querySelector(`#preview-container-${n.id} .preview-placeholder`);
         
-        if (n.type === 'ai_decision') {
-          n.properties.last_chat_history = [];
-          const chatContainer = document.getElementById(`chat-container-${n.id}`);
-          if (chatContainer) {
-            chatContainer.innerHTML = '<span class="preview-placeholder">Memproses...</span>';
+        if (previewImg) {
+          previewImg.src = '';
+          previewImg.style.display = 'none';
+          if (previewPlaceholder) {
+            previewPlaceholder.style.display = 'block';
+            previewPlaceholder.textContent = 'Memproses...';
+          }
+        } else if (n.type !== 'folder' && n.type !== 'rtsp_input') {
+          const previewContainer = document.getElementById(`preview-container-${n.id}`);
+          if (previewContainer) {
+            previewContainer.innerHTML = '<span class="preview-placeholder">Memproses...</span>';
+          }
+          
+          if (n.type === 'ai_decision') {
+            n.properties.last_chat_history = [];
+            const chatContainer = document.getElementById(`chat-container-${n.id}`);
+            if (chatContainer) {
+              chatContainer.innerHTML = '<span class="preview-placeholder">Memproses...</span>';
+            }
           }
         }
-      }
 
-      // Clear DOM logs console
-      const logsConsole = document.getElementById(`yolo-logs-${n.id}`);
-      if (logsConsole) {
-        logsConsole.innerHTML = '<div style="color:var(--text-muted);">Memproses flow...</div>';
-      }
-    });
-
-    // Refresh all pointer node images from backend
-    _nodes.forEach(n => {
-      if (n.type === 'pointer') {
-        updatePointerNodeImage(n.id);
-      }
-    });
-
-    // Reset any existing processing glow styles
-    document.querySelectorAll('.node').forEach(el => {
-      el.classList.remove('processing-glow', 'preview-pulse-glow');
-    });
-
-    try {
-      const payload = {
-        nodes: _nodes,
-        connections: _connections
-      };
-      if (runOnlyNodes) {
-        payload.run_only_nodes = runOnlyNodes;
-      }
-
-      const r = await fetch('/api/run-flow', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        const logsConsole = document.getElementById(`yolo-logs-${n.id}`);
+        if (logsConsole && n.type !== 'folder') {
+          logsConsole.innerHTML = '<div style="color:var(--text-muted);">Memproses flow...</div>';
+        }
       });
-      
-      if (!r.ok) {
-        let errDetail = `HTTP error! status: ${r.status}`;
-        try {
-          const errJson = await r.json();
-          if (errJson && errJson.detail) {
-            errDetail = errJson.detail;
-          }
-        } catch (e) {}
-        showToast(`Run Flow Error: ${errDetail}`, 'error');
-        throw new Error(errDetail);
-      }
 
-      const reader = r.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        
-        buffer = lines.pop(); // save trailing line
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const ev = JSON.parse(line);
-            await handleFlowEvent(ev);
-          } catch (err) {
-            console.error('Failed to parse event line:', line, err);
-          }
+      // Refresh all pointer node images from backend
+      _nodes.forEach(n => {
+        if (n.type === 'pointer') {
+          updatePointerNodeImage(n.id);
         }
-      }
+      });
 
-      if (buffer.trim()) {
-        try {
-          const ev = JSON.parse(buffer);
-          await handleFlowEvent(ev);
-        } catch (err) {
-          console.error('Failed to parse final event buffer:', buffer, err);
-        }
-      }
-    } catch (e) {
-      console.error('Run flow error:', e);
-      showToast('Gagal terhubung ke backend server', 'error');
-      
-      // Cleanup glows
+      // Reset any existing processing glow styles
       document.querySelectorAll('.node').forEach(el => {
         el.classList.remove('processing-glow', 'preview-pulse-glow');
       });
-    } finally {
+
+      let stepResult = null;
+
       try {
-        const sess = await fetch('/api/flow-session').then(r => r.json());
-        if (!sess.is_running) {
-          setFlowButtonState(false);
+        const payload = {
+          nodes: _nodes,
+          connections: _connections
+        };
+        if (runOnlyNodes) {
+          payload.run_only_nodes = runOnlyNodes;
+        }
+
+        _flowAbortController = new AbortController();
+        const r = await fetch('/api/run-flow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: _flowAbortController.signal
+        });
+        
+        if (!r.ok) {
+          let errDetail = `HTTP error! status: ${r.status}`;
+          try {
+            const errJson = await r.json();
+            if (errJson && errJson.detail) {
+              errDetail = errJson.detail;
+            }
+          } catch (e) {}
+          showToast(`Run Flow Error: ${errDetail}`, 'error');
+          appendFlowLogLine(`[RUN ERROR] ${errDetail}`, 'error');
+          document.querySelectorAll('.node').forEach(el => {
+            el.classList.remove('processing-glow', 'preview-pulse-glow');
+          });
+          loopActive = false;
+          break;
+        }
+
+        const reader = r.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop(); // save trailing line
+
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+                stepResult = ev;
+              }
+              await handleFlowEvent(ev);
+            } catch (err) {
+              console.error('Failed to parse event line:', line, err);
+            }
+          }
+        }
+
+        if (buffer.trim()) {
+          try {
+            const ev = JSON.parse(buffer);
+            if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+              stepResult = ev;
+            }
+            await handleFlowEvent(ev);
+          } catch (err) {
+            console.error('Failed to parse final event buffer:', buffer, err);
+          }
         }
       } catch (e) {
-        setFlowButtonState(false);
+        if (e && e.name === 'AbortError') {
+          loopActive = false;
+          break;
+        }
+        console.error('Run flow error:', e);
+        showToast('Run flow error: ' + e.message, 'error');
+        loopActive = false;
+        break;
+      } finally {
+        _flowAbortController = null;
+      }
+
+      // Check if we should loop for folder mode
+      if (stepResult && stepResult.type === 'done' && stepResult.is_folder_mode) {
+        const isFinished = stepResult.is_last_image || (stepResult.current_index + 1 >= stepResult.total_images);
+        if (!isFinished && _isFlowRunning) {
+          appendFlowLogLine(`[FOLDER LOOP] Selesai ${stepResult.filename} (${stepResult.current_index + 1}/${stepResult.total_images}). Melanjutkan ke gambar berikutnya...`, 'info');
+          // Short delay between images to allow UI repaint and responsiveness
+          await new Promise(res => setTimeout(res, 250));
+          loopActive = true;
+        } else {
+          loopActive = false;
+          if (isFinished) {
+            appendFlowLogLine(`[FOLDER FINISHED] Seluruh ${stepResult.total_images} gambar dalam folder berhasil diproses!`, 'success');
+            showToast(`Selesai! Seluruh ${stepResult.total_images} gambar dalam folder telah diproses.`, 'success');
+          }
+        }
+      } else {
+        // Non-folder mode (single image) completes in 1 iteration
+        loopActive = false;
       }
     }
+
+    setFlowButtonState(false);
   };
 
   // --- Toast Notification helper ---
@@ -2048,7 +2292,7 @@
   document.addEventListener('paste', (e) => {
     if (!_selectedNodeId) return;
     const node = _nodes.find(n => n.id === _selectedNodeId);
-    if (node && node.type === 'single_image') {
+    if (node && (node.type === 'single_image' || node.type === 'size_percent')) {
       const items = e.clipboardData.items;
       for (let i = 0; i < items.length; i++) {
         if (items[i].type.indexOf('image') !== -1) {

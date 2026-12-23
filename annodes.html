@@ -241,6 +241,8 @@
     /* Sidebar */
     #sidebar {
       width: 250px;
+      min-height: 0;
+      overflow-y: auto;
       background: var(--bg-secondary);
       border-right: 1px solid var(--border);
       display: flex;
@@ -250,6 +252,7 @@
     }
     
     .sidebar-section {
+      flex-shrink: 0;
       padding: 16px;
       border-bottom: 1px solid var(--border);
     }
@@ -347,6 +350,8 @@
     .node {
       position: absolute;
       width: 300px;
+      min-width: 260px;
+      box-sizing: border-box;
       background: rgba(19, 24, 36, 0.95);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -452,6 +457,37 @@
       display: flex;
       flex-direction: column;
       gap: 12px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    /* Universal Node Corner Resize Handle */
+    .node-resize-handle {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 14px;
+      height: 14px;
+      cursor: nwse-resize;
+      z-index: 25;
+      opacity: 0.4;
+      transition: opacity 0.15s;
+      background: linear-gradient(
+        135deg,
+        transparent 50%,
+        rgba(148, 163, 184, 0.75) 50%,
+        rgba(148, 163, 184, 0.75) 60%,
+        transparent 60%,
+        transparent 74%,
+        rgba(148, 163, 184, 0.75) 74%,
+        rgba(148, 163, 184, 0.75) 84%,
+        transparent 84%
+      );
+      border-bottom-right-radius: 10px;
+    }
+    .node:hover .node-resize-handle,
+    .node-resize-handle:hover {
+      opacity: 1;
     }
     
     /* Node Fields */
@@ -554,17 +590,97 @@
       user-select: none;
     }
     
-    .node.yolo_detector, .node.sam3, .node.preview, .node.overlap_comparator, .node.pointer, .node.ai_decision, .node.save_annotation, .node.ai_queueing {
-      width: fit-content !important;
+    .node.yolo_detector, .node.sam3, .node.preview, .node.fast_preview, .node.overlap_comparator, .node.pointer, .node.ai_decision, .node.save_annotation, .node.ai_queueing, .node.size_percent, .node.rtsp_input {
+      width: fit-content;
       min-width: 320px;
     }
+
+    .node.tracker, .node.kalman_tracker { width: 420px; min-width: 320px; }
+    .node.video_input { width: 350px; min-width: 260px; }
+    .node.save_video { width: 280px; }
+    .video-export-link { align-self: flex-start; text-decoration: none; }
+    .node.video_input video { width: 100%; max-height: 240px; background: #070b14; border-radius: 7px; }
+    .video-input-filename { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8rem; }
+    .tracker-button {
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: rgba(255,255,255,0.06);
+      color: inherit;
+      padding: 3px 6px;
+      font-size: 0.68rem;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .tracker-button:hover { background: rgba(255,255,255,0.14); }
+    .tracker-button:disabled { opacity: 0.6; cursor: wait; }
+    .tracker-flip { margin-left: 4px; padding: 0 4px; }
+    .tracker-counters {
+      max-height: 110px;
+      flex-shrink: 0;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+    .tracker-counters table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.73rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .tracker-counters th, .tracker-counters td {
+      padding: 4px 8px;
+      text-align: right;
+      border-bottom: 1px solid var(--border);
+    }
+    .tracker-counters th { position: sticky; top: 0; background: #141d2c; }
+    .tracker-counters :is(th, td):first-child { text-align: left; }
+    .tracker-counters tr:last-child td { border-bottom: 0; }
+    .tracker-status { color: var(--text-muted); font-size: 0.7rem; }
+    .tracker-stage {
+      position: relative;
+      display: grid;
+      place-items: center;
+      flex: 1;
+      min-height: 200px;
+      overflow: hidden;
+      background: #070b14;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+    .tracker-viewport { position: relative; }
+    .tracker-viewport img, .tracker-viewport svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .tracker-viewport svg { color: #67e8f9; touch-action: none; }
+    .tracker-line, .tracker-arrow {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      filter: drop-shadow(0 0 2px #000);
+      pointer-events: none;
+    }
+    .tracker-hit { stroke: transparent; stroke-width: 18; cursor: move; }
+    .tracker-start, .tracker-end { fill: currentColor; stroke: #070b14; stroke-width: 2; cursor: grab; }
+    .tracker-start:active, .tracker-end:active { cursor: grabbing; }
     
     .resizable-box {
       resize: both;
       overflow: hidden;
       min-width: 280px;
-      min-height: 140px;
+      min-height: 80px;
       position: relative;
+    }
+
+    .ai-history-container.resizable-box {
+      resize: both;
+      overflow-y: auto !important;
+      min-width: 280px;
+      min-height: 80px;
     }
     
     .resizable-box img {
@@ -895,10 +1011,14 @@
       position: fixed;
       top: 60px;
       right: 20px;
-      width: 460px;
-      max-width: calc(100vw - 40px);
-      height: 380px;
-      max-height: calc(100vh - 80px);
+      width: 480px;
+      min-width: 340px;
+      max-width: calc(100vw - 30px);
+      height: 420px;
+      min-height: 220px;
+      max-height: calc(100vh - 40px);
+      resize: both;
+      overflow: hidden;
       background: rgba(13, 17, 28, 0.96);
       backdrop-filter: blur(12px);
       border: 1px solid rgba(16, 185, 129, 0.35);
@@ -907,7 +1027,6 @@
       z-index: 9999;
       display: flex;
       flex-direction: column;
-      overflow: hidden;
       color: var(--text-primary);
       user-select: none;
       animation: popin 0.18s ease-out;
@@ -1222,6 +1341,13 @@
             </svg>
             Folder
           </div>
+          <div class="node-template-btn" data-type="rtsp_input">
+            <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor">
+              <path d="M17,10.5V7A1,1 0 0,0 16,6H4A1,1 0 0,0 3,7V17A1,1 0 0,0 4,18H16A1,1 0 0,0 17,17V13.5L21,17.5V6.5L17,10.5Z"/>
+            </svg>
+            RTSP Input
+          </div>
+          <div class="node-template-btn" data-type="video_input">Video Input</div>
         </div>
       </div>
       
@@ -1246,6 +1372,8 @@
             </svg>
             Overlap Comparator
           </div>
+          <div class="node-template-btn" data-type="tracker">ByteTrack Tracker</div>
+          <div class="node-template-btn" data-type="kalman_tracker">Kalman Tracker</div>
           <div class="node-template-btn" data-type="ai_decision">
             <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor">
               <path d="M12,2C6.5,2 2,6.5 2,12C2,17.5 6.5,22 12,22C17.5,22 22,17.5 22,12C22,6.5 17.5,2 12,2M12,20C7.6,20 4,16.4 4,12C4,7.6 7.6,4 12,4C16.4,4 20,7.6 20,12C20,16.4 16.4,20 12,20M13,7H11V9H13V7M13,11H11V17H13V11Z"/>
@@ -1270,6 +1398,12 @@
             </svg>
             Pointer
           </div>
+          <div class="node-template-btn" data-type="size_percent">
+            <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor">
+              <path d="M19,19H5V5H19M19,3H5A2,2 0 0,0 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V5A2,2 0 0,0 19,3M7,7H17V9H7V7Z"/>
+            </svg>
+            Size %
+          </div>
         </div>
       </div>
 
@@ -1282,12 +1416,19 @@
             </svg>
             Preview
           </div>
+          <div class="node-template-btn" data-type="fast_preview">
+            <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor">
+              <path d="M13,2L3,14H12L11,22L21,10H12L13,2Z"/>
+            </svg>
+            Fast Preview
+          </div>
           <div class="node-template-btn" data-type="save_annotation">
             <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor">
               <path d="M15,9H5V5H15M12,19A3,3 0 0,1 9,16A3,3 0 0,1 12,13A3,3 0 0,1 15,16A3,3 0 0,1 12,19M17,3H5C3.89,3 3,3.89 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V7L17,3Z"/>
             </svg>
             Save Annotation
           </div>
+          <div class="node-template-btn" data-type="save_video">Save to Video</div>
         </div>
       </div>
     </div>
@@ -1314,18 +1455,24 @@
   <div id="toast-container"></div>
 
   <!-- Load core script first so window.NodeDefaults / window.NodeRenderers / window.App are initialized -->
-  <script src="/annodes.js?v=2.0.3"></script>
+  <script src="/annodes.js?v=2.0.13"></script>
 
   <!-- Node Modules (must come AFTER annodes.js) -->
   <script src="/nodes/single_image.js?v=2.0.3"></script>
-  <script src="/nodes/folder.js?v=2.0.3"></script>
+  <script src="/nodes/folder.js?v=2.0.6"></script>
+  <script src="/nodes/rtsp_input.js?v=1.0.2"></script>
+  <script src="/nodes/video_input.js?v=1.1.0"></script>
   <script src="/nodes/yolo_detector.js?v=2.0.3"></script>
   <script src="/nodes/sam3.js?v=2.0.3"></script>
   <script src="/nodes/preview.js?v=2.0.3"></script>
-  <script src="/nodes/overlap_comparator.js?v=2.0.3"></script>
+  <script src="/nodes/fast_preview.js?v=1.0.0"></script>
+  <script src="/nodes/tracker.js?v=1.2.0"></script>
+  <script src="/nodes/overlap_comparator.js?v=2.0.7"></script>
   <script src="/nodes/ai_decision.js?v=2.0.3"></script>
   <script src="/nodes/ai_queueing.js?v=2.0.3"></script>
   <script src="/nodes/pointer.js?v=2.0.3"></script>
-  <script src="/nodes/save_annotation.js?v=2.0.3"></script>
+  <script src="/nodes/save_annotation.js?v=2.0.4"></script>
+  <script src="/nodes/save_video.js?v=1.0.0"></script>
+  <script src="/nodes/size_percent.js?v=1.0.0"></script>
 </body>
 </html>

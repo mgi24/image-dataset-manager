@@ -162,3 +162,12 @@ Proposal jenis kendaraan v3.pdf
 license plate segment.v1-segment.yolov11/
 sam3.1.pt
 *.pt
+*.mp4
+*.webm
+runs/
+uploads/
+recamera/
+video/
+model/
+sort_model/
+det.txt

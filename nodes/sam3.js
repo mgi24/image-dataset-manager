@@ -6,11 +6,182 @@
     verbose: false,
     device: window.App.getCachedGpus()[0]?.id || 'cuda:0',
     prompt_bindings: {},
+    class_rules: {},
     last_preview: null,
     last_logs: null,
     preview_width: 280,
     preview_height: 140
   };
+
+  // Helper: render rules panel for a given prompt text key
+  function renderSam3RulesPanel(container, node, promptKey, inputClasses) {
+    container.innerHTML = '';
+    if (!node.properties.class_rules) node.properties.class_rules = {};
+    let ruleData = node.properties.class_rules[promptKey];
+    if (!ruleData) {
+      ruleData = {
+        rules: [{ type: 'biggest_bbox', target: inputClasses.length > 0 ? '0' : '' }],
+        fallback: inputClasses.length > 1 ? '1' : '0'
+      };
+      node.properties.class_rules[promptKey] = ruleData;
+      window.App.saveCanvas();
+    }
+
+    const ruleTypes = [
+      { value: 'biggest_bbox', label: 'Biggest Bounding Box' },
+      { value: 'biggest_segment', label: 'Biggest Segment' },
+      { value: 'size_more_than', label: 'Size More Than %' },
+      { value: 'size_less_than', label: 'Size Less Than %' }
+    ];
+
+    const needsValue = (t) => t === 'size_more_than' || t === 'size_less_than';
+
+    // Render each rule row
+    ruleData.rules.forEach((rule, rIdx) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex; align-items:center; gap:4px; margin-bottom:4px; flex-wrap:wrap;';
+
+      const numLabel = document.createElement('span');
+      numLabel.textContent = `${rIdx + 1}.`;
+      numLabel.style.cssText = 'font-size:0.7rem; color:var(--text-muted); min-width:16px;';
+
+      const typeSel = document.createElement('select');
+      typeSel.className = 'binding-select';
+      typeSel.style.cssText = 'font-size:0.68rem; padding:2px 4px; flex:1; min-width:60px;';
+      ruleTypes.forEach(rt => {
+        const o = document.createElement('option');
+        o.value = rt.value; o.textContent = rt.label;
+        if (rt.value === rule.type) o.selected = true;
+        typeSel.appendChild(o);
+      });
+      typeSel.onchange = () => {
+        rule.type = typeSel.value;
+        if (needsValue(rule.type) && rule.value === undefined) rule.value = 0.5;
+        window.App.saveCanvas();
+        renderSam3RulesPanel(container, node, promptKey, inputClasses);
+      };
+
+      // Value input for size rules (sub-1% decimal precision supported)
+      let valueInpWrapper = null;
+      if (needsValue(rule.type)) {
+        valueInpWrapper = document.createElement('div');
+        valueInpWrapper.style.cssText = 'display:inline-flex; align-items:center; gap:2px;';
+
+        const valueInp = document.createElement('input');
+        valueInp.type = 'number';
+        valueInp.min = '0.001';
+        valueInp.max = '100';
+        valueInp.step = '0.01';
+        valueInp.value = rule.value !== undefined ? rule.value : 0.5;
+        valueInp.style.cssText = 'width:52px; font-size:0.68rem; padding:2px 4px; text-align:right; border:1px solid rgba(255,255,255,0.15); border-radius:4px; background:rgba(255,255,255,0.06); color:inherit; font-weight:600;';
+        
+        const pctSpan = document.createElement('span');
+        pctSpan.textContent = '%';
+        pctSpan.style.cssText = 'font-size:0.68rem; color:var(--accent); font-weight:700;';
+
+        const updateVal = () => {
+          const v = parseFloat(valueInp.value);
+          rule.value = isNaN(v) ? 0.01 : Math.max(0.0001, Math.min(100, v));
+          window.App.saveCanvas();
+        };
+        valueInp.oninput = updateVal;
+        valueInp.onchange = updateVal;
+
+        valueInpWrapper.append(valueInp, pctSpan);
+      }
+
+      const arrow = document.createElement('span');
+      arrow.textContent = '→';
+      arrow.style.cssText = 'font-size:0.75rem; color:var(--text-muted);';
+
+      const classSel = document.createElement('select');
+      classSel.className = 'binding-select';
+      classSel.style.cssText = 'font-size:0.68rem; padding:2px 4px; min-width:70px;';
+      // Add __ignore__ option first
+      const optIgnore = document.createElement('option');
+      optIgnore.value = '__ignore__'; optIgnore.textContent = '⊘ Ignore';
+      classSel.appendChild(optIgnore);
+      inputClasses.forEach((iClass, iIdx) => {
+        const o = document.createElement('option');
+        o.value = iIdx; o.textContent = iClass.name;
+        classSel.appendChild(o);
+      });
+      classSel.value = rule.target;
+      classSel.onchange = () => {
+        rule.target = classSel.value;
+        window.App.saveCanvas();
+      };
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'node-close-btn';
+      delBtn.textContent = '×';
+      delBtn.style.cssText = 'font-size:0.85rem; padding:0 3px; cursor:pointer;';
+      delBtn.onclick = () => {
+        if (ruleData.rules.length <= 1) return;
+        ruleData.rules.splice(rIdx, 1);
+        window.App.saveCanvas();
+        renderSam3RulesPanel(container, node, promptKey, inputClasses);
+      };
+
+      row.append(numLabel, typeSel);
+      if (valueInpWrapper) row.appendChild(valueInpWrapper);
+      row.append(arrow, classSel, delBtn);
+      container.appendChild(row);
+    });
+
+    // Else / fallback row
+    const elseRow = document.createElement('div');
+    elseRow.style.cssText = 'display:flex; align-items:center; gap:4px; margin-bottom:4px;';
+
+    const elseNumLabel = document.createElement('span');
+    elseNumLabel.textContent = `${ruleData.rules.length + 1}.`;
+    elseNumLabel.style.cssText = 'font-size:0.7rem; color:var(--text-muted); min-width:16px;';
+
+    const elseLabel = document.createElement('span');
+    elseLabel.textContent = 'Else';
+    elseLabel.style.cssText = 'font-size:0.7rem; font-weight:600; color:var(--accent); flex:1; text-align:center;';
+
+    const elseArrow = document.createElement('span');
+    elseArrow.textContent = '→';
+    elseArrow.style.cssText = 'font-size:0.75rem; color:var(--text-muted);';
+
+    const elseSel = document.createElement('select');
+    elseSel.className = 'binding-select';
+    elseSel.style.cssText = 'font-size:0.68rem; padding:2px 4px; min-width:70px;';
+    // Add __ignore__ option
+    const elseOptIgnore = document.createElement('option');
+    elseOptIgnore.value = '__ignore__'; elseOptIgnore.textContent = '⊘ Ignore';
+    elseSel.appendChild(elseOptIgnore);
+    inputClasses.forEach((iClass, iIdx) => {
+      const o = document.createElement('option');
+      o.value = iIdx; o.textContent = iClass.name;
+      if (String(iIdx) === String(ruleData.fallback)) o.selected = true;
+      elseSel.appendChild(o);
+    });
+    if (ruleData.fallback !== '__ignore__') elseSel.value = ruleData.fallback;
+    elseSel.onchange = () => {
+      ruleData.fallback = elseSel.value;
+      window.App.saveCanvas();
+    };
+
+    const elseSpacer = document.createElement('span');
+    elseSpacer.style.cssText = 'min-width:18px;';
+
+    elseRow.append(elseNumLabel, elseLabel, elseArrow, elseSel, elseSpacer);
+    container.appendChild(elseRow);
+
+    // + Add Rule button
+    const addBtn = document.createElement('button');
+    addBtn.className = 'btn-add-class';
+    addBtn.style.cssText = 'padding:3px 8px; font-size:0.68rem; margin:4px 0 0 0; width:100%;';
+    addBtn.textContent = '+ Add Rule';
+    addBtn.onclick = () => {
+      ruleData.rules.push({ type: 'biggest_bbox', target: inputClasses.length > 0 ? '0' : '' });
+      window.App.saveCanvas();
+      renderSam3RulesPanel(container, node, promptKey, inputClasses);
+    };
+    container.appendChild(addBtn);
+  }
 
   window.App.refreshSam3Bindings = async function(nodeId) {
     const bindingList = document.getElementById(`binding-list-${nodeId}`);
@@ -61,6 +232,10 @@
       opt.textContent = c.name;
       classSel.appendChild(opt);
     });
+    // "Send to rules" option
+    const optRules = document.createElement('option');
+    optRules.value = '__rules__'; optRules.textContent = 'Send to rules';
+    classSel.appendChild(optRules);
 
     const addBtn = document.createElement('button');
     addBtn.className = 'btn-add-class';
@@ -91,6 +266,9 @@
     }
 
     promptKeys.forEach(pText => {
+      const rowWrapper = document.createElement('div');
+      rowWrapper.style.cssText = 'margin-bottom:2px;';
+
       const row = document.createElement('div');
       row.className = 'binding-row';
 
@@ -105,10 +283,31 @@
         opt.value = idx; opt.textContent = c.name;
         select.appendChild(opt);
       });
+      // "Send to rules" option
+      const optRules = document.createElement('option');
+      optRules.value = '__rules__'; optRules.textContent = 'Send to rules';
+      select.appendChild(optRules);
+
       select.value = bindings[pText];
+
+      // Rules panel container
+      const rulesPanel = document.createElement('div');
+      rulesPanel.style.cssText = 'margin:4px 0 6px 0; padding:6px 8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:6px;';
+
+      const showRulesPanel = () => {
+        if (select.value === '__rules__') {
+          rulesPanel.style.display = 'block';
+          renderSam3RulesPanel(rulesPanel, node, pText, inputClasses);
+        } else {
+          rulesPanel.style.display = 'none';
+          rulesPanel.innerHTML = '';
+        }
+      };
+
       select.onchange = () => {
         node.properties.prompt_bindings[pText] = select.value;
         window.App.saveCanvas();
+        showRulesPanel();
       };
 
       const delBtn = document.createElement('button');
@@ -118,12 +317,19 @@
       delBtn.style.padding = '0 4px';
       delBtn.onclick = () => {
         delete node.properties.prompt_bindings[pText];
+        // Also clean up rules for this prompt
+        if (node.properties.class_rules) delete node.properties.class_rules[pText];
         window.App.refreshSam3Bindings(nodeId);
         window.App.saveCanvas();
       };
 
       row.append(label, select, delBtn);
-      bindingList.appendChild(row);
+      rowWrapper.appendChild(row);
+      rowWrapper.appendChild(rulesPanel);
+      bindingList.appendChild(rowWrapper);
+
+      // Initialize rules panel if already set to __rules__
+      showRulesPanel();
     });
   };
 
